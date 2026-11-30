@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import tempfile
 from pathlib import Path
 
 import cv2
@@ -35,6 +36,17 @@ def parse_args() -> argparse.Namespace:
         help="Unsharp mask amount.",
     )
     parser.add_argument("--quality", type=int, default=98, help="JPEG quality.")
+    parser.add_argument(
+        "--multi-view-inpaint",
+        action="store_true",
+        help="Replace planar-facade occlusions using aligned neighboring captures before enhancement.",
+    )
+    parser.add_argument("--mvi-window", type=int, default=4,
+                        help="Neighbor captures checked on either side for multi-view filling.")
+    parser.add_argument("--mvi-max-side", type=int, default=1600,
+                        help="Proxy image maximum side for alignment and occlusion detection.")
+    parser.add_argument("--mvi-min-neighbors", type=int, default=2,
+                        help="Minimum agreeing neighboring views required before filling.")
     return parser.parse_args()
 
 
@@ -86,17 +98,38 @@ def main() -> int:
     images = sorted(image_source.glob("*.jpg"))
     if not images:
         raise SystemExit(f"No JPG images found under {image_source}")
-    for index, image_path in enumerate(images, start=1):
-        enhance_image(
-            image_path,
-            image_target / image_path.name,
-            scale=args.scale,
-            clahe_clip=args.clahe_clip,
-            sharpen=args.sharpen,
-            quality=args.quality,
-        )
-        if index % 20 == 0 or index == len(images):
-            print(f"[prep] {index}/{len(images)} images")
+    stage = tempfile.TemporaryDirectory(prefix="gridsim_multiview_") if args.multi_view_inpaint else None
+    try:
+        source_for_enhancement = image_source
+        if args.multi_view_inpaint:
+            from multiview_inpaint_facade import process_session
+
+            source_for_enhancement = Path(stage.name) / "images"
+            report = process_session(
+                source,
+                source_for_enhancement,
+                target / "masks",
+                target / "multiview_report.json",
+                window=args.mvi_window,
+                max_side=args.mvi_max_side,
+                min_neighbors=args.mvi_min_neighbors,
+            )
+            print(f"[prep] multi-view fills: {report['filled_images']}/{report['image_count']} images")
+
+        for index, image_path in enumerate(images, start=1):
+            enhance_image(
+                source_for_enhancement / image_path.name,
+                image_target / image_path.name,
+                scale=args.scale,
+                clahe_clip=args.clahe_clip,
+                sharpen=args.sharpen,
+                quality=args.quality,
+            )
+            if index % 20 == 0 or index == len(images):
+                print(f"[prep] {index}/{len(images)} images")
+    finally:
+        if stage is not None:
+            stage.cleanup()
 
     print(f"[prep] output: {target}")
     return 0

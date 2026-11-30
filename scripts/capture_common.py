@@ -60,23 +60,42 @@ def _payload(data, size, digest, label):
 def _atomic(path, data):
     temp = path.with_suffix(path.suffix + ".part"); temp.write_bytes(data); temp.replace(path)
 
-async def receive_capture_result(websocket, capture_id, timeout_s, session_dir):
+async def receive_capture_result(websocket, capture_id, timeout_s, session_dir,
+                                 on_exposed=None):
     uploaded = False
+    uploaded_metadata = None
     async with asyncio.timeout(timeout_s):
         while True:
             raw = await websocket.recv()
             if isinstance(raw, bytes): raise RuntimeError("Binary payload without upload header")
             message = json.loads(raw); kind = message.get("type")
+            if kind == "capture_exposed":
+                if message.get("capture_id") == capture_id and on_exposed is not None:
+                    on_exposed()
+                continue
             if kind == "capture_upload_start":
-                if message.get("capture_id") != capture_id: raise RuntimeError("Upload capture_id mismatch")
+                matches = message.get("capture_id") == capture_id
                 photo_name = _filename(message.get("photo_filename"), ".jpg")
                 metadata_name = _filename(message.get("metadata_filename"), ".json")
                 photo = _payload(await websocket.recv(), message.get("photo_size"), message.get("photo_sha256"), "photo")
                 metadata = _payload(await websocket.recv(), message.get("metadata_size"), message.get("metadata_sha256"), "metadata")
-                _atomic(session_dir / "images" / photo_name, photo)
-                _atomic(session_dir / "metadata" / metadata_name, metadata); uploaded = True
+                if matches:
+                    _atomic(session_dir / "images" / photo_name, photo)
+                    _atomic(session_dir / "metadata" / metadata_name, metadata)
+                    uploaded = True
+                    try:
+                        uploaded_metadata = json.loads(metadata)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        uploaded_metadata = None
                 continue
             if kind != "capture_result": continue
-            if message.get("capture_id") != capture_id: raise RuntimeError("Capture response ID mismatch")
+            if message.get("capture_id") != capture_id: continue
             if message.get("success") and not uploaded: raise RuntimeError("Success without uploaded files")
+            if message.get("success") and uploaded_metadata:
+                camera = uploaded_metadata.get("camera") or {}
+                message["actual_image_width"] = camera.get("image_width")
+                message["actual_image_height"] = camera.get("image_height")
+                selected = camera.get("selected_resolution") or {}
+                message["requested_image_width"] = selected.get("width")
+                message["requested_image_height"] = selected.get("height")
             return message

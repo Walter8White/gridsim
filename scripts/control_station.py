@@ -5,14 +5,16 @@ import asyncio
 import sys
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal, QObject, QEvent
-from PySide6.QtGui import QPixmap, QShortcut, QKeySequence, QTransform
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QEvent, QThread, QProcess
+from PySide6.QtGui import QPixmap, QShortcut, QKeySequence, QTransform, QPainter, QPen, QColor, QImageReader
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QFormLayout, QLabel, QPushButton, QLineEdit, QSpinBox,
     QDoubleSpinBox, QTabWidget, QGroupBox, QDial, QPlainTextEdit, QCheckBox,
-    QProgressBar, QSplitter, QSlider, QComboBox, QToolButton, QDialog)
+    QProgressBar, QSplitter, QSlider, QComboBox, QToolButton, QDialog,
+    QFileDialog, QScrollArea, QMessageBox, QStackedWidget)
 from control_station_backend import Station
 
 
@@ -60,6 +62,134 @@ class Bridge(QObject):
             finally:
                 self.jobs.discard(task)
         return asyncio.run_coroutine_threadsafe(invoke(), self.loop)
+
+
+class InpaintWorker(QObject):
+    frame = Signal(object)
+    log = Signal(str)
+    finished = Signal(bool, str)
+
+    def __init__(self, session_dir: Path, output_dir: Path):
+        super().__init__()
+        self.session_dir = session_dir
+        self.output_dir = output_dir
+
+    def run(self):
+        try:
+            from multiview_inpaint_facade import process_session
+
+            image_output = self.output_dir / "images"
+            masks_output = self.output_dir / "masks"
+            report_path = self.output_dir / "multiview_report.json"
+            self.output_dir.mkdir(parents=True, exist_ok=False)
+            self.log.emit(f"MVI · {self.session_dir}")
+            self.log.emit(f"OUTPUT · {self.output_dir}")
+
+            def on_frame(item):
+                self.frame.emit(item)
+                self.log.emit(
+                    f"FRAME {item['index']}/{item['total']} · {item['capture']} · "
+                    f"{item['status']} · {item['replaced_pixel_fraction']:.2%} replaced · "
+                    f"{item['aligned_neighbor_count']} aligned views · "
+                    f"{item['filtered_candidate_fraction']:.2%} coherent candidates"
+                )
+
+            report = process_session(self.session_dir, image_output, masks_output,
+                                     report_path, frame_callback=on_frame)
+            for filename in ("manifest.jsonl",):
+                source = self.session_dir / filename
+                if source.exists():
+                    import shutil
+                    shutil.copy2(source, self.output_dir / filename)
+            metadata = self.session_dir / "metadata"
+            if metadata.exists():
+                import shutil
+                shutil.copytree(metadata, self.output_dir / "metadata")
+            self.finished.emit(True, f"MVI COMPLETE · {report['filled_images']}/{report['image_count']} images modified")
+        except Exception as exc:
+            self.finished.emit(False, f"MVI ERROR · {exc}")
+
+
+class FrameBoard(QWidget):
+    """Scrollable frame map; capture zero starts at the upper-right corner."""
+    selected = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.paths: list[Path] = []
+        self.thumb_cache: OrderedDict[str, QPixmap] = OrderedDict()
+        self.columns = 4
+        self.tile_w = 166
+        self.tile_h = 124
+        self.setMinimumSize(self.columns * self.tile_w, self.tile_h)
+
+    def set_paths(self, paths):
+        self.paths = [Path(path) for path in paths]
+        self.thumb_cache.clear()
+        rows = max(1, (len(self.paths) + self.columns - 1) // self.columns)
+        self.setMinimumSize(self.columns * self.tile_w, rows * self.tile_h)
+        self.updateGeometry()
+        self.update()
+
+    def append_path(self, path):
+        self.paths.append(Path(path))
+        rows = max(1, (len(self.paths) + self.columns - 1) // self.columns)
+        self.setMinimumSize(self.columns * self.tile_w, rows * self.tile_h)
+        self.updateGeometry()
+        self.update()
+
+    def thumbnail(self, path):
+        key = str(path)
+        if key in self.thumb_cache:
+            self.thumb_cache.move_to_end(key)
+            return self.thumb_cache[key]
+        reader = QImageReader(key)
+        reader.setAutoTransform(True)
+        reader.setScaledSize(reader.size().scaled(self.tile_w - 10, self.tile_h - 28,
+                                                  Qt.AspectRatioMode.KeepAspectRatio))
+        pixmap = QPixmap.fromImageReader(reader)
+        if not pixmap.isNull():
+            pixmap = pixmap.scaled(self.tile_w - 10, self.tile_h - 28,
+                                   Qt.AspectRatioMode.KeepAspectRatio,
+                                   Qt.TransformationMode.SmoothTransformation)
+        self.thumb_cache[key] = pixmap
+        while len(self.thumb_cache) > 220:
+            self.thumb_cache.popitem(last=False)
+        return pixmap
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(event.rect(), QColor("#f7f7f7"))
+        first_row = max(0, event.rect().top() // self.tile_h)
+        last_row = min((len(self.paths) - 1) // self.columns, event.rect().bottom() // self.tile_h)
+        for row in range(first_row, last_row + 1):
+            for column in range(self.columns):
+                index = row * self.columns + (self.columns - 1 - column)
+                if index >= len(self.paths):
+                    continue
+                x, y = column * self.tile_w, row * self.tile_h
+                tile = self.thumbnail(self.paths[index])
+                tile_rect = tile.rect()
+                left = x + (self.tile_w - tile_rect.width()) // 2
+                top = y + 5
+                painter.setPen(QPen(QColor("#dddddd"), 1))
+                painter.setBrush(QColor("white"))
+                painter.drawRoundedRect(x + 3, y + 3, self.tile_w - 6, self.tile_h - 6, 5, 5)
+                if not tile.isNull():
+                    painter.drawPixmap(left, top, tile)
+                painter.setPen(QColor("#333333"))
+                painter.drawText(x + 7, y + self.tile_h - 8,
+                                 f"{index + 1:04d} · {self.paths[index].name[:15]}")
+        painter.end()
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        column = int(event.position().x() // self.tile_w)
+        row = int(event.position().y() // self.tile_h)
+        index = row * self.columns + (self.columns - 1 - column)
+        if 0 <= index < len(self.paths):
+            self.selected.emit(str(self.paths[index]))
 
 
 class JogDial(QDial):
@@ -170,10 +300,18 @@ class Window(QMainWindow):
         self.pine_units_fields = {}
         self.loop_demo_active = False
         self.loop_demo_starting = False
+        self.manual_pass_completed = 0
+        self.scan_active = False
         self.detected_details = {"pine": None, "zaber": None}
         self.frame_time = 0
         self.setWindowTitle("GridSim · Motor control station" + (" · DEMO" if args.demo else ""))
-        self.resize(1500, 960)
+        screen = QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen is not None else None
+        if available is None:
+            self.resize(1400, 850)
+        else:
+            self.resize(max(720, min(1500, available.width() - 32)),
+                        max(480, min(900, available.height() - 32)))
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
@@ -192,6 +330,13 @@ class Window(QMainWindow):
             demo_tag.setStyleSheet("font: 700 11px 'DejaVu Sans Mono'; color: #DB000D; padding: 5px 9px; border: 1px solid #DB000D")
             brand_row.addWidget(demo_tag)
         brand_row.addStretch()
+        self.stop_button = QPushButton("STOP ALL  ·  Esc")
+        self.stop_button.setStyleSheet(
+            "background: #DB000D; color: white; font-size: 15px; "
+            "font-weight: 700; padding: 9px 18px; border: 1px solid #a9000a; border-radius: 6px"
+        )
+        self.stop_button.clicked.connect(self.stop)
+        brand_row.addWidget(self.stop_button)
         layout.addLayout(brand_row)
         bar = QHBoxLayout()
         self.detect = QPushButton("Detect")
@@ -299,8 +444,28 @@ class Window(QMainWindow):
         note = QLabel("PINE · RELATIVE POSITION · VISUAL REF")
         note.setWordWrap(True)
         controls_layout.addWidget(note)
+        requirements = QGroupBox("Required devices")
+        requirements_row = QHBoxLayout(requirements)
+        self.require_pine = QCheckBox("PINE II")
+        self.require_pine.setChecked(False)
+        self.require_zaber = QCheckBox("Zaber")
+        self.require_zaber.setChecked(True)
+        self.require_iphone = QCheckBox("iPhone")
+        self.require_iphone.setChecked(True)
+        for toggle in (self.require_pine, self.require_zaber, self.require_iphone):
+            toggle.toggled.connect(self.device_requirements_changed)
+            requirements_row.addWidget(toggle)
+        requirements_row.addStretch(1)
+        controls_layout.addWidget(requirements)
+        self.loop_demo_button = QPushButton("LOOP DEMO · 300–900 mm")
+        self.loop_demo_button.clicked.connect(self.toggle_loop_demo)
+        controls_layout.addWidget(self.loop_demo_button)
         controls_layout.addStretch()
-        self.tabs.addTab(controls, "Manual control")
+        controls_scroll = QScrollArea()
+        controls_scroll.setWidgetResizable(True)
+        controls_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        controls_scroll.setWidget(controls)
+        self.tabs.addTab(controls_scroll, "Manual control")
         camera_panel = QWidget()
         camera_form = QFormLayout(camera_panel)
         self.camera_settings = {}
@@ -340,16 +505,22 @@ class Window(QMainWindow):
         camera_form.addRow(self.unlock_camera)
         self.camera_settings_status = QLabel("IPHONE · WAITING")
         camera_form.addRow(self.camera_settings_status)
-        self.tabs.addTab(camera_panel, "Camera")
+        camera_scroll = QScrollArea()
+        camera_scroll.setWidgetResizable(True)
+        camera_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        camera_scroll.setWidget(camera_panel)
+        self.tabs.addTab(camera_scroll, "Camera")
         recording = QWidget()
-        form = QFormLayout(recording)
+        recording_layout = QVBoxLayout(recording)
+        form = QFormLayout()
+        recording_layout.addLayout(form)
         self.fields = {}
         for key, label, default, minimum, maximum in (
             ("start", "Start (mm)", 0, -100000, 100000),
             ("end", "End (mm)", 2, -100000, 100000),
             ("step", "Step (mm)", 1, .001, 100000),
-            ("speed", "Travel speed (mm/s)", 1, .001, 100),
-            ("settle", "Settle before photo (s)", .5, 0, 60),
+            ("speed", "Travel speed (mm/s)", 40, .001, 100),
+            ("settle", "Settle before photo (s)", .1, 0, 60),
             ("timeout", "Photo/upload timeout (s)", 60, 1, 600)):
             spin = QDoubleSpinBox()
             spin.setDecimals(3)
@@ -357,54 +528,88 @@ class Window(QMainWindow):
             spin.setValue(default)
             self.fields[key] = spin
             form.addRow(label.upper(), spin)
+        self.pass_count = QSpinBox()
+        self.pass_count.setRange(1, 100)
+        self.pass_count.setValue(3)
+        form.addRow("VERTICAL PASSES", self.pass_count)
+        self.pass_spacing = QDoubleSpinBox()
+        self.pass_spacing.setDecimals(1)
+        self.pass_spacing.setRange(-10000, 10000)
+        self.pass_spacing.setValue(200.0)
+        self.pass_spacing.setSuffix(" mm")
+        self.pass_spacing.valueChanged.connect(self.update_pass_status)
+        form.addRow("MANUAL HORIZONTAL STEP (mm)", self.pass_spacing)
         self.start_current = QCheckBox("Start at current Zaber position")
         self.start_current.setChecked(True)
         self.fields["start"].setEnabled(False)
         self.start_current.toggled.connect(lambda value: self.fields["start"].setEnabled(not value))
         form.addRow(self.start_current)
-        self.output = QLineEdit("captures/iphone_zaber")
+        self.output = QLineEdit("captures/concrete_wall")
         form.addRow("OUTPUT", self.output)
-        self.record = QPushButton("Start photo scan")
+        self.record = QPushButton("Scan")
         self.record.clicked.connect(self.start_recording)
         form.addRow(self.record)
+        pass_row = QHBoxLayout()
+        self.pass_status = QLabel("PASS 1 / 3 READY")
+        self.pass_count.valueChanged.connect(self.update_pass_status)
+        pass_row.addWidget(self.pass_status, 1)
+        self.reset_passes_button = QPushButton("Reset Pass Set")
+        self.reset_passes_button.clicked.connect(self.reset_pass_set)
+        pass_row.addWidget(self.reset_passes_button)
+        form.addRow(pass_row)
         self.progress = QProgressBar()
         self.progress.setValue(0)
         form.addRow(self.progress)
         self.scan_limit = QLabel("MAX 1000 PHOTOS · ZABER LIMITS ACTIVE")
         form.addRow(self.scan_limit)
-        self.tabs.addTab(recording, "Photo recording")
+        recording_scroll = QScrollArea()
+        recording_scroll.setWidgetResizable(True)
+        recording_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        recording_scroll.setWidget(recording)
+        self.tabs.addTab(recording_scroll, "Photo recording")
+        self.recording_tab = recording_scroll
+        self.create_processing_controls(recording_layout)
+        self.create_frame_view_tab()
         camera_box = QWidget()
         camera_layout = QVBoxLayout(camera_box)
         self.camera_status = QLabel("CAMERA · WAITING")
         camera_layout.addWidget(self.camera_status)
         self.camera = QLabel(" ")
         self.camera.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.camera.setMinimumSize(560, 420)
+        self.camera.setMinimumSize(360, 240)
         self.camera.setStyleSheet("background: #080e17; border: 1px solid #304155; border-radius: 12px")
         camera_layout.addWidget(self.camera, 1)
-        split.addWidget(camera_box)
+        self.side_stack = QStackedWidget()
+        self.side_stack.addWidget(camera_box)
+        self.side_stack.addWidget(self.frame_display)
+        split.addWidget(self.side_stack)
         split.setSizes([760, 700])
-        stop = QPushButton("STOP ALL  ·  Esc")
-        stop.setStyleSheet("background: #DB000D; color: white; font-size: 20px; padding: 12px")
-        stop.clicked.connect(self.stop)
         actions = QHBoxLayout()
-        self.loop_demo_button = QPushButton("LOOP DEMO · 300–900 mm")
-        self.loop_demo_button.clicked.connect(self.toggle_loop_demo)
-        actions.addWidget(self.loop_demo_button)
-        actions.addWidget(stop, 1)
         self.quit_button = QPushButton("Quit · Ctrl+Q")
         self.quit_button.clicked.connect(self.close)
+        actions.addStretch()
         actions.addWidget(self.quit_button)
         layout.addLayout(actions)
+        self.log_label = QLabel("STATION LOG")
+        self.log_label.setStyleSheet(
+            "font: 700 13px 'DejaVu Sans Mono'; color: #DB000D; padding: 3px 2px"
+        )
+        layout.addWidget(self.log_label)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setMaximumBlockCount(250)
-        self.log.setMaximumHeight(84)
-        self.log.hide()
+        self.log.setMaximumBlockCount(1000)
+        self.log.setMinimumHeight(80)
+        self.log.setMaximumHeight(140)
+        self.log.setStyleSheet(
+            "QPlainTextEdit { background: #171c22; color: #f4f7fa; "
+            "border: 2px solid #697783; border-radius: 6px; "
+            "font: 12px 'DejaVu Sans Mono'; padding: 7px; }"
+        )
         layout.addWidget(self.log)
         QShortcut(QKeySequence("Escape"), self, activated=self.stop)
         QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.close)
         self.tabs.currentChanged.connect(self.release_jogs)
+        self.tabs.currentChanged.connect(self.update_side_panel)
         QApplication.instance().installEventFilter(self)
         bridge.event.connect(self.on_event)
         self.timer = QTimer(self)
@@ -418,6 +623,228 @@ class Window(QMainWindow):
         self.detection_running = False
         QTimer.singleShot(250, lambda: self.detect_all(automatic=True))
         self.refresh()
+
+    def create_frame_view_tab(self):
+        panel = QWidget()
+        self.frame_view_panel = panel
+        layout = QVBoxLayout(panel)
+        self.inspector_title = QLabel("Select a frame in the gallery")
+        layout.addWidget(self.inspector_title)
+        self.frame_inspector = QLabel(" ")
+        self.frame_inspector.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.frame_inspector.setMinimumSize(280, 200)
+        self.frame_inspector.setStyleSheet("background: #080e17; border-radius: 8px")
+        layout.addWidget(self.frame_inspector, 1)
+        self.tabs.addTab(panel, "Frame View")
+
+        self.frame_display = QTabWidget()
+        self.pre_board = self.make_frame_view()
+        self.post_board = self.make_frame_view()
+        self.frame_display.addTab(self.pre_board, "Original frames")
+        self.frame_display.addTab(self.post_board, "Processed frames")
+        self.inpaint_thread = None
+        self.inpaint_worker = None
+        self.pix4d_process = None
+        latest = self.latest_capture_session(Path("captures/concrete_wall"))
+        if latest is not None:
+            self.load_frame_session(latest)
+
+    def create_processing_controls(self, parent_layout):
+        group = QGroupBox("Image processing")
+        layout = QVBoxLayout(group)
+        path_row = QHBoxLayout()
+        self.frame_session = QLineEdit("captures/concrete_wall")
+        path_row.addWidget(self.frame_session, 1)
+        browse_session = QPushButton("Browse session")
+        browse_session.clicked.connect(self.browse_frame_session)
+        path_row.addWidget(browse_session)
+        layout.addLayout(path_row)
+
+        actions = QHBoxLayout()
+        self.inpaint_button = QPushButton("Multi-view inpainting")
+        self.inpaint_button.clicked.connect(self.start_inpainting)
+        actions.addWidget(self.inpaint_button)
+        self.pix4d_last = QSpinBox()
+        self.pix4d_last.setRange(3, 1000)
+        self.pix4d_last.setValue(18)
+        self.pix4d_pose = QComboBox()
+        self.pix4d_pose.addItem("No position priors", "none")
+        self.pix4d_pose.addItem("Zaber position priors", "zaber")
+        actions.addWidget(QLabel("PIX4D FRAMES"))
+        actions.addWidget(self.pix4d_last)
+        actions.addWidget(self.pix4d_pose)
+        self.pix4d_button = QPushButton("Run Pix4D")
+        self.pix4d_button.setEnabled(False)
+        self.pix4d_button.clicked.connect(self.start_pix4d)
+        actions.addWidget(self.pix4d_button)
+        layout.addLayout(actions)
+
+        self.mvi_progress = QProgressBar()
+        self.mvi_progress.setValue(0)
+        layout.addWidget(self.mvi_progress)
+        self.frame_log = QPlainTextEdit()
+        self.frame_log.setReadOnly(True)
+        self.frame_log.setMaximumBlockCount(1000)
+        self.frame_log.setMaximumHeight(120)
+        layout.addWidget(self.frame_log)
+        parent_layout.addWidget(group)
+
+    @staticmethod
+    def latest_capture_session(root):
+        root = root.expanduser()
+        sessions = [path for path in root.glob("session_*")
+                    if (path / "images").is_dir() and any((path / "images").glob("*.jpg"))]
+        return max(sessions, key=lambda path: path.stat().st_mtime) if sessions else None
+
+    def make_frame_view(self):
+        board = FrameBoard()
+        scroll = QScrollArea()
+        scroll.setWidget(board)
+        scroll.setWidgetResizable(False)
+        board.selected.connect(self.select_frame)
+        return scroll
+    @staticmethod
+    def show_frame_preview(path, target):
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        reader.setScaledSize(reader.size().scaled(1800, 1300, Qt.AspectRatioMode.KeepAspectRatio))
+        pixmap = QPixmap.fromImageReader(reader)
+        if not pixmap.isNull():
+            target.setPixmap(pixmap.scaled(target.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                                           Qt.TransformationMode.SmoothTransformation))
+
+    def select_frame(self, path):
+        self.show_frame_preview(path, self.frame_inspector)
+        self.inspector_title.setText(Path(path).name)
+
+    def update_side_panel(self, index):
+        self.side_stack.setCurrentIndex(1 if self.tabs.widget(index) is self.frame_view_panel else 0)
+
+    def browse_frame_session(self):
+        path = QFileDialog.getExistingDirectory(self, "Capture session", self.frame_session.text())
+        if path:
+            self.frame_session.setText(path)
+            self.load_frame_session(Path(path))
+
+    def load_frame_session(self, session_dir):
+        self.frame_session.setText(str(session_dir))
+        image_dir = Path(session_dir) / "images"
+        files = sorted([*image_dir.glob("*.jpg"), *image_dir.glob("*.jpeg")])
+        self.pre_board.widget().set_paths(files)
+        output_dir = self.processed_output_for_session(session_dir)
+        processed = sorted([*(output_dir / "images").glob("*.jpg"),
+                            *(output_dir / "images").glob("*.jpeg")])
+        self.post_board.widget().set_paths(processed)
+        if files:
+            self.select_frame(str(files[0]))
+        self.pix4d_button.setEnabled((output_dir / "metadata").is_dir() and bool(processed))
+
+    def processed_output_for_session(self, session_dir):
+        session_dir = Path(session_dir).expanduser()
+        processed_root = session_dir.parent / "processed"
+        candidates = [path for path in processed_root.glob(f"{session_dir.name}_mvi*")
+                      if (path / "images").is_dir()]
+        if candidates:
+            return max(candidates, key=lambda path: path.stat().st_mtime)
+        return processed_root / f"{session_dir.name}_mvi"
+
+    def next_processed_output_for_session(self, session_dir):
+        output_dir = self.processed_output_for_session(session_dir)
+        if not output_dir.exists():
+            return output_dir
+        version = 2
+        while True:
+            candidate = output_dir.parent / f"{Path(session_dir).name}_mvi_v{version}"
+            if not candidate.exists():
+                return candidate
+            version += 1
+
+    def load_pre_frames(self):
+        self.load_frame_session(Path(self.frame_session.text()).expanduser())
+
+    def start_inpainting(self):
+        session_dir = Path(self.frame_session.text()).expanduser()
+        if not (session_dir / "images").is_dir():
+            QMessageBox.warning(self, "Photo recording", "Choose a capture session containing an images folder.")
+            return
+        output_dir = self.next_processed_output_for_session(session_dir)
+        self.load_pre_frames()
+        self.post_board.widget().set_paths([])
+        self.frame_display.setCurrentIndex(1)
+        self.mvi_progress.setRange(0, 0)
+        self.inpaint_button.setEnabled(False)
+        self.pix4d_button.setEnabled(False)
+        self.frame_log.appendPlainText("MVI · START")
+        self.tabs.setCurrentWidget(self.recording_tab)
+        self.inpaint_thread = QThread(self)
+        self.inpaint_worker = InpaintWorker(session_dir, output_dir)
+        self.inpaint_worker.moveToThread(self.inpaint_thread)
+        self.inpaint_thread.started.connect(self.inpaint_worker.run)
+        self.inpaint_worker.frame.connect(self.on_inpaint_frame)
+        self.inpaint_worker.log.connect(self.frame_log.appendPlainText)
+        self.inpaint_worker.finished.connect(self.on_inpaint_finished)
+        self.inpaint_worker.finished.connect(self.inpaint_thread.quit)
+        self.inpaint_thread.finished.connect(self.inpaint_worker.deleteLater)
+        self.inpaint_thread.finished.connect(self.inpaint_thread.deleteLater)
+        self.inpaint_thread.start()
+
+    def on_inpaint_frame(self, item):
+        board = self.post_board.widget()
+        board.append_path(item["image_path"])
+        self.mvi_progress.setRange(0, item["total"])
+        self.mvi_progress.setValue(item["index"])
+
+    def on_inpaint_finished(self, success, message):
+        self.inpaint_button.setEnabled(True)
+        self.mvi_progress.setRange(0, 1)
+        self.mvi_progress.setValue(1 if success else 0)
+        self.frame_log.appendPlainText(message)
+        output_dir = self.processed_output_for_session(Path(self.frame_session.text()))
+        self.pix4d_button.setEnabled(success and (output_dir / "metadata").is_dir())
+        if success:
+            self.load_frame_session(Path(self.frame_session.text()).expanduser())
+        self.inpaint_worker = None
+        self.inpaint_thread = None
+
+    def start_pix4d(self):
+        session_dir = self.processed_output_for_session(Path(self.frame_session.text()))
+        if not (session_dir / "images").is_dir() or not (session_dir / "metadata").is_dir():
+            QMessageBox.warning(self, "Pix4D", "Run multi-view inpainting first or choose a processed capture set.")
+            return
+        if self.pix4d_process is not None:
+            return
+        script = Path(__file__).resolve().parent / "pix4d_iphone_smoke.py"
+        command = [sys.executable, str(script), "--session-dir", str(session_dir),
+                   "--last", str(self.pix4d_last.value()),
+                   "--pose-source", self.pix4d_pose.currentData()]
+        self.frame_log.appendPlainText("PIX4D · " + " ".join(command))
+        self.pix4d_process = QProcess(self)
+        self.pix4d_process.setWorkingDirectory(str(Path(__file__).resolve().parent.parent))
+        self.pix4d_process.readyReadStandardOutput.connect(self.read_pix4d_output)
+        self.pix4d_process.readyReadStandardError.connect(self.read_pix4d_error)
+        self.pix4d_process.finished.connect(self.pix4d_finished)
+        self.pix4d_button.setEnabled(False)
+        self.pix4d_process.start(sys.executable, command[1:])
+
+    def read_pix4d_output(self):
+        if self.pix4d_process:
+            data = bytes(self.pix4d_process.readAllStandardOutput()).decode(errors="replace")
+            if data:
+                self.frame_log.appendPlainText(data.rstrip())
+
+    def read_pix4d_error(self):
+        if self.pix4d_process:
+            data = bytes(self.pix4d_process.readAllStandardError()).decode(errors="replace")
+            if data:
+                self.frame_log.appendPlainText(data.rstrip())
+
+    def pix4d_finished(self, code, exit_status):
+        self.read_pix4d_output()
+        self.read_pix4d_error()
+        self.frame_log.appendPlainText(f"PIX4D · {'COMPLETE' if code == 0 else f'FAILED ({code})'}")
+        self.pix4d_process.deleteLater()
+        self.pix4d_process = None
+        self.pix4d_button.setEnabled(True)
 
     def send_jog(self, key):
         dial = self.dials[key]
@@ -558,29 +985,72 @@ class Window(QMainWindow):
             return
         if automatic and self.auto_detection_running:
             return
-        if automatic and {"pine1", "pine2", "zaber"}.issubset(self.connected):
+        required = self.required_devices()
+        missing = (("pine" in required and not {"pine1", "pine2"}.issubset(self.connected))
+                   or ("zaber" in required and "zaber" not in self.connected))
+        if automatic and not missing:
             return
         self.release_jogs()
         self.detection_running = True
         self.auto_detection_running = automatic
         self.refresh()
         future = self.bridge.submit("detect", self.usb.text().strip(), self.ble.text().strip(),
-                                    *(s.value() for s in self.ports), automatic)
+                                    *(s.value() for s in self.ports), automatic, required)
         future.add_done_callback(lambda _: self.bridge.event.emit("detection_done", automatic))
 
     def detect_manually(self):
         self.detect_all(automatic=False)
 
     def auto_detect_missing(self):
-        if not self.busy and not self.detection_running:
+        required = self.required_devices()
+        missing_hardware = (("pine" in required and not {"pine1", "pine2"}.issubset(self.connected))
+                            or ("zaber" in required and "zaber" not in self.connected))
+        if missing_hardware and not self.busy and not self.detection_running:
             self.detect_all(automatic=True)
+
+    def required_devices(self):
+        required = set()
+        if self.require_pine.isChecked():
+            required.add("pine")
+        if self.require_zaber.isChecked():
+            required.add("zaber")
+        if self.require_iphone.isChecked():
+            required.add("iphone")
+        return required
+
+    def device_requirements_changed(self, *_):
+        self.refresh()
+        QTimer.singleShot(0, self.auto_detect_missing)
 
     def start_recording(self):
         self.release_jogs()
+        if self.manual_pass_completed >= self.pass_count.value():
+            self.manual_pass_completed = 0
+            self.update_pass_status()
         config = {key: field.value() for key, field in self.fields.items()}
-        config.update(start_current=self.start_current.isChecked(), output=self.output.text().strip())
+        config.update(start_current=self.start_current.isChecked(), output=self.output.text().strip(),
+                      pass_count=self.pass_count.value(),
+                      pass_spacing_mm=self.pass_spacing.value(),
+                      require_pine=self.require_pine.isChecked())
         self.progress.setValue(0)
         self.bridge.submit("record", config)
+
+    def update_pass_status(self, *_):
+        total = self.pass_count.value()
+        if self.manual_pass_completed >= total:
+            self.pass_status.setText(f"ALL {total} PASSES COMPLETE")
+        elif self.manual_pass_completed:
+            self.pass_status.setText(
+                f"MOVE {self.pass_spacing.value():+.1f} MM · PASS "
+                f"{self.manual_pass_completed + 1} / {total}"
+            )
+        else:
+            self.pass_status.setText("PASS 1 / %d READY" % total)
+
+    def reset_pass_set(self):
+        self.bridge.submit("reset_manual_passes")
+        self.manual_pass_completed = 0
+        self.update_pass_status()
 
     def refresh(self):
         for key, box in self.axis_boxes.items():
@@ -592,8 +1062,13 @@ class Window(QMainWindow):
             key = token.removesuffix("_return")
             button.setEnabled(key in self.connected and not self.busy and not self.detection_running
                               and not button.property("working"))
-        self.record.setEnabled(self.phone and "zaber" in self.connected and self.zaber_homed
-                               and not self.busy and not self.detection_running)
+        scan_devices_ready = (self.phone and "zaber" in self.connected and self.zaber_homed
+                              and (not self.require_pine.isChecked()
+                                   or {"pine1", "pine2"}.issubset(self.connected)))
+        self.record.setText("SCANNING…" if self.scan_active else "SCAN")
+        self.record.setEnabled(scan_devices_ready and not self.busy and not self.detection_running
+                               and not self.scan_active)
+        self.reset_passes_button.setEnabled(not self.busy and not self.detection_running)
         for widget in (self.camera_device, self.camera_resolution, self.focus_lock, self.focus_position,
                        self.exposure_lock, self.iso, self.shutter, self.exposure_bias,
                        self.white_balance_lock, self.photogrammetry, self.unlock_camera):
@@ -651,7 +1126,7 @@ class Window(QMainWindow):
             widget.blockSignals(True); widget.setRange(float(minimum), float(maximum))
             widget.setValue(float(state.get(key, minimum))); widget.blockSignals(False)
         self.camera_status.setText(
-            f"CAMERA · live · PHOTO {state.get('resolution_id', '—')} · PC FEED UP TO 30 FPS")
+            f"CAMERA · live · PHOTO {state.get('resolution_id', '—')} · PC FEED UP TO 20 FPS")
         self.camera_settings_status.setText(
             f"CAMERA · {state.get('camera_state', 'unknown')} · "
             f"FOCUS {'LOCKED' if state.get('pass_locked') else 'AVAILABLE'} · "
@@ -667,6 +1142,57 @@ class Window(QMainWindow):
         if kind == "status":
             self.log.appendPlainText(value)
             self.log.show()
+        elif kind == "capture_missing":
+            missing_log = f"PHOTO MISSING · {value['capture_id']} · {value['reason']}"
+            self.frame_log.appendPlainText(missing_log)
+            self.log.appendPlainText(missing_log)
+            self.log.show()
+            answer = QMessageBox.question(
+                self, "Photo not received",
+                f"Photo at {value['target_mm']:.3f} mm was not received.\n\n"
+                f"Retry this photo with a {value['timeout_s']:.0f} s timeout?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            retry = answer == QMessageBox.StandardButton.Yes
+            self.frame_log.appendPlainText("PHOTO RETRY · YES" if retry else "PHOTO SKIPPED · NO")
+            self.bridge.submit("resolve_capture_retry", value["capture_id"], retry)
+        elif kind == "pass_complete":
+            self.manual_pass_completed = value["completed"]
+            self.update_pass_status()
+            if value["all_complete"]:
+                self.pass_status.setText(f"ALL {value['total']} PASSES COMPLETE")
+            message = (f"PASS {value['completed']}/{value['total']} COMPLETE · "
+                       f"X OFFSET {value['offset_mm']:.1f} MM · {value['directory']}")
+            self.log.appendPlainText(message)
+            self.frame_log.appendPlainText(message)
+            if not value["all_complete"]:
+                QMessageBox.information(
+                    self, "Vertical pass complete",
+                    f"Move the horizontal carriage by {self.pass_spacing.value():.1f} mm, "
+                    f"then click OK to continue with pass {value['completed'] + 1}/{value['total']}."
+                )
+                self.bridge.submit("continue_passes")
+        elif kind == "session_started":
+            session_dir = Path(value["directory"])
+            self.frame_session.setText(str(session_dir))
+            self.pre_board.widget().set_paths([])
+            self.post_board.widget().set_paths([])
+            self.frame_inspector.clear()
+            self.inspector_title.setText("Waiting for original frames")
+            self.frame_display.setCurrentIndex(0)
+            self.pix4d_button.setEnabled(False)
+            self.frame_log.appendPlainText(f"ORIGINAL FRAMES · {session_dir}")
+        elif kind == "capture_saved":
+            image_path = Path(value["image_path"])
+            board = self.pre_board.widget()
+            if image_path not in board.paths:
+                board.append_path(image_path)
+                self.select_frame(str(image_path))
+            self.frame_session.setText(str(image_path.parent.parent))
+            self.frame_display.setCurrentIndex(0)
+            self.frame_log.appendPlainText(f"ORIGINAL · {image_path.name}")
+            self.log.appendPlainText(f"ORIGINAL SAVED · {image_path.name}")
         elif kind == "station_ready":
             self.station_ready = bool(value)
             self.refresh()
@@ -677,9 +1203,16 @@ class Window(QMainWindow):
             self.busy = value
             self.release_jogs()
             self.refresh()
+        elif kind == "scan_state":
+            self.scan_active = bool(value)
+            self.refresh()
         elif kind == "phone":
             self.phone = value
-            if not value:
+            if value:
+                self.camera.clear()
+                self.camera.setText("Waiting for camera feed…")
+                self.camera_status.setText("CAMERA · waiting for frames")
+            else:
                 self.camera.clear()
                 self.camera.setText("iPhone disconnected")
                 self.camera_status.setText("CAMERA · disconnected")
@@ -706,10 +1239,9 @@ class Window(QMainWindow):
         elif kind == "preview":
             pixmap = QPixmap()
             if pixmap.loadFromData(value, "JPEG"):
-                # The iPhone sends sensor-native landscape frames while it is
-                # held upright. Rotate only the live preview; still captures
-                # keep their own camera orientation and full-resolution data.
-                pixmap = pixmap.transformed(QTransform().rotate(90), Qt.TransformationMode.SmoothTransformation)
+                # Keep landscape 4:3 while matching the requested upside-down mount.
+                pixmap = pixmap.transformed(QTransform().rotate(180),
+                                            Qt.TransformationMode.SmoothTransformation)
                 self.camera.setPixmap(pixmap.scaled(self.camera.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
                 self.frame_time = time.monotonic()
                 self.camera_status.setText("CAMERA · live")
@@ -765,6 +1297,14 @@ class Window(QMainWindow):
             self.refresh()
 
     def closeEvent(self, event):
+        if getattr(self, "inpaint_thread", None) is not None and self.inpaint_thread.isRunning():
+            self.frame_log.appendPlainText("MVI · wait for processing to finish before closing the station")
+            event.ignore()
+            return
+        if getattr(self, "pix4d_process", None) is not None:
+            self.frame_log.appendPlainText("PIX4D · wait for processing to finish before closing the station")
+            event.ignore()
+            return
         if getattr(self, "shutdown_complete", False):
             event.accept()
             return

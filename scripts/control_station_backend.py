@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from capture_common import positions, receive_capture_result, utc_now
+from capture_common import _atomic, _filename, _payload, positions, utc_now
 from pine2_ble import find_pine, CHARACTERISTIC_UUID
 
 
@@ -23,6 +23,24 @@ class CaptureInbox:
         if isinstance(item, Exception):
             raise item
         return item
+
+
+class CaptureJob:
+    def __init__(self, capture_id, directory):
+        self.capture_id = capture_id
+        self.directory = directory
+        self.accept_upload = True
+        self.uploaded = False
+        self.metadata = None
+        self.reset_attempt()
+
+    def reset_attempt(self):
+        loop = asyncio.get_running_loop()
+        self.exposed = loop.create_future()
+        self.ready = loop.create_future()
+        self.result = loop.create_future()
+        self.uploaded = False
+        self.metadata = None
 
 
 def scan_positions(start, end, step, limit=1000):
@@ -45,6 +63,7 @@ class Station:
         self.zaber_homed = False
         self.axis = None
         self.phone = None
+        self.preview_phone = None
         self.inbox = CaptureInbox()
         self.motor_ports = (1, 2)
         self.position = {"pine1": 0., "pine2": 0., "zaber": 0.}
@@ -55,6 +74,12 @@ class Station:
         self.last_detection_errors = {}
         self.connected = set()
         self.scan = None
+        self.scan_active = False
+        self.pass_continue_future = None
+        self.capture_decisions = {}
+        self.capture_jobs = {}
+        self.active_upload = None
+        self.manual_pass_campaign = None
         self.loop_demo_task = None
         self.loop_demo_running = False
         self.loop_demo_starting = False
@@ -123,6 +148,11 @@ class Station:
         self.status(f"Listening for GridCapture on port {port}" + (" — DEMO: simulated motors" if self.demo else ""))
 
     async def phone_client(self, socket, _path=None):
+        request_path = (_path or getattr(socket, "path", None) or
+                        getattr(getattr(socket, "request", None), "path", None))
+        if request_path in {"/preview", "/preview/"}:
+            await self.preview_client(socket)
+            return
         if self.phone is not None:
             await socket.close(code=1013, reason="An iPhone is already connected")
             return
@@ -134,21 +164,112 @@ class Station:
             async for raw in socket:
                 if isinstance(raw, str):
                     message = json.loads(raw)
+                    # Keep compatibility with GridCapture builds that still send
+                    # the preview on the control websocket.
                     if message.get("type") == "preview":
-                        data = base64.b64decode(message["jpeg"], validate=True)
-                        if len(data) <= 2_000_000:
-                            self.emit("preview", data)
+                        self.emit_preview(message)
                         continue
                     if message.get("type") == "camera_state":
                         self.emit("camera_state", message)
                         continue
-                if self.scan is not None:
-                    await self.inbox.queue.put(raw)
+                    if message.get("type") in {"capture_exposed", "capture_ready",
+                                                "capture_upload_start", "capture_result"}:
+                        await self.handle_capture_message(raw)
+                        continue
+                if isinstance(raw, bytes) and self.active_upload is not None:
+                    await self.handle_capture_message(raw)
+                    continue
         finally:
             self.phone = None
             self.emit("phone", False)
             await self.stop()
             self.status("iPhone disconnected")
+
+    async def preview_client(self, socket):
+        if self.preview_phone is not None:
+            await self.preview_phone.close(code=1013, reason="Replacing camera preview stream")
+        self.preview_phone = socket
+        try:
+            async for raw in socket:
+                if not isinstance(raw, str):
+                    continue
+                message = json.loads(raw)
+                if message.get("type") in {"capture_exposed", "capture_ready"}:
+                    await self.handle_capture_message(raw)
+                    continue
+                if message.get("type") != "preview":
+                    continue
+                self.emit_preview(message)
+        finally:
+            if self.preview_phone is socket:
+                self.preview_phone = None
+
+    def emit_preview(self, message):
+        try:
+            data = base64.b64decode(message.get("jpeg", ""), validate=True)
+        except (ValueError, TypeError):
+            return
+        if 0 < len(data) <= 2_000_000:
+            self.emit("preview", data)
+
+    async def handle_capture_message(self, raw):
+        if isinstance(raw, bytes):
+            upload = self.active_upload
+            if upload is None:
+                return
+            upload["parts"].append(raw)
+            if len(upload["parts"]) < 2:
+                return
+            self.active_upload = None
+            header, job, (photo, metadata) = upload["header"], upload["job"], upload["parts"]
+            photo = _payload(photo, header.get("photo_size"), header.get("photo_sha256"), "photo")
+            metadata = _payload(metadata, header.get("metadata_size"), header.get("metadata_sha256"), "metadata")
+            if job is None or not job.accept_upload:
+                return
+            photo_name = _filename(header.get("photo_filename"), ".jpg")
+            metadata_name = _filename(header.get("metadata_filename"), ".json")
+            _atomic(job.directory / "images" / photo_name, photo)
+            _atomic(job.directory / "metadata" / metadata_name, metadata)
+            try:
+                job.metadata = json.loads(metadata)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                job.metadata = None
+            job.uploaded = True
+            self.emit("capture_saved", {"capture_id": job.capture_id,
+                                        "image_path": str(job.directory / "images" / photo_name),
+                                        "metadata_path": str(job.directory / "metadata" / metadata_name),
+                                        "pass_index": (job.metadata or {}).get("pass_index")})
+            return
+
+        message = json.loads(raw)
+        capture_id = message.get("capture_id")
+        job = self.capture_jobs.get(capture_id)
+        kind = message.get("type")
+        if kind in {"capture_exposed", "capture_ready"}:
+            future = getattr(job, "exposed" if kind == "capture_exposed" else "ready", None)
+            if future is not None and not future.done():
+                future.set_result(True)
+        elif kind == "capture_upload_start":
+            self.active_upload = {"header": message, "job": job, "parts": []}
+            # Older GridCapture builds do not send explicit exposure/ready
+            # signals. Upload starts only after the local JPEG is captured and
+            # saved, so it is a safe backwards-compatible motion trigger.
+            if job is not None:
+                for future in (job.exposed, job.ready):
+                    if not future.done():
+                        future.set_result(True)
+        elif kind == "capture_result" and job is not None and not job.result.done():
+            if message.get("success") and not job.uploaded:
+                job.result.set_exception(RuntimeError("iPhone reported success without a complete upload"))
+                return
+            if message.get("success") and job.metadata:
+                camera = job.metadata.get("camera") or {}
+                message["actual_image_width"] = camera.get("image_width")
+                message["actual_image_height"] = camera.get("image_height")
+                selected = camera.get("selected_resolution") or {}
+                message["requested_image_width"] = selected.get("width")
+                message["requested_image_height"] = selected.get("height")
+            job.result.set_result(message)
 
     def notify(self, _, data):
         self.buffer += bytes(data).decode("ascii", errors="replace")
@@ -172,7 +293,7 @@ class Station:
                         if match:
                             return int(match[1])
 
-    async def detect(self, port, address, motor1, motor2, automatic=False):
+    async def detect(self, port, address, motor1, motor2, automatic=False, required_devices=None):
         if self.detecting or self.scan or self.homing or self.loop_demo_running or self.loop_demo_starting:
             raise RuntimeError("Stop the current operation before detecting")
         # The GUI sends zero-demand updates when it releases controls. Those
@@ -181,7 +302,8 @@ class Station:
             return
         if automatic and self.zaber_target is not None and abs(self.zaber_speed) > .1:
             return
-        if motor1 == motor2:
+        required_devices = set(("pine", "zaber") if required_devices is None else required_devices)
+        if "pine" in required_devices and motor1 == motor2:
             raise ValueError("Choose two different PINE ports")
         self.detecting = True
         if not automatic:
@@ -195,21 +317,23 @@ class Station:
                 self.emit("zaber_homed", True)
                 return
             if not automatic:
-                self.references.clear()
-                self.zaber_homed = False
-                self.emit("zaber_homed", False)
-                if self.pine:
-                    await self.pine.disconnect()
-                    self.pine = None
-                    self.pine_address = None
-                if self.zaber:
-                    await self.serial(self.zaber.connection.close)
-                    self.zaber = self.axis = None
-                    self.zaber_port = None
+                if "pine" in required_devices:
+                    self.references.clear()
+                    if self.pine:
+                        await self.pine.disconnect()
+                        self.pine = None
+                        self.pine_address = None
+                if "zaber" in required_devices:
                     self.zaber_homed = False
-                self.connected.clear()
-                self.emit("connected", [])
-            if self.pine is None:
+                    self.emit("zaber_homed", False)
+                    if self.zaber:
+                        await self.serial(self.zaber.connection.close)
+                        self.zaber = self.axis = None
+                        self.zaber_port = None
+                    self.connected.discard("zaber")
+                if "pine" in required_devices:
+                    self.connected.difference_update(("pine1", "pine2"))
+            if "pine" in required_devices and self.pine is None:
                 try:
                     from bleak import BleakClient
                     pine_address = await find_pine(address or None)
@@ -235,7 +359,7 @@ class Station:
                     if self.pine:
                         await self.pine.disconnect()
                         self.pine = None
-            if self.zaber is None:
+            if "zaber" in required_devices and self.zaber is None:
                 try:
                     from serial.tools import list_ports
                     from zaber_stage import detect_ascii
@@ -286,9 +410,10 @@ class Station:
             self.emit("connected", sorted(self.connected))
             self.emit("positions", dict(self.position))
             self.emit("connection_details", {"pine": self.pine_address, "zaber": self.zaber_port})
+            pine_state = "connected" if {"pine1", "pine2"}.issubset(self.connected) else "disconnected"
             zaber_state = "disconnected" if "zaber" not in self.connected else "homed" if self.zaber_homed else "connected · home required"
-            self.status("Detection complete · PINE " + ("connected" if {"pine1", "pine2"}.issubset(self.connected) else "disconnected")
-                        + " · Zaber " + zaber_state)
+            self.status("Detection complete · PINE " + (pine_state if "pine" in required_devices else "not required")
+                        + " · Zaber " + (zaber_state if "zaber" in required_devices else "not required"))
 
     def pine_disconnected(self):
         self.pine = None
@@ -708,56 +833,354 @@ class Station:
                 raise RuntimeError("Set a reference first")
             self.set_pine_target(key, self.references[key])
 
+    async def resolve_capture_retry(self, capture_id, retry):
+        decision = self.capture_decisions.get(capture_id)
+        if decision is not None and not decision.done():
+            decision.set_result(bool(retry))
+
+    async def continue_passes(self):
+        future = self.pass_continue_future
+        if future is not None and not future.done():
+            future.set_result(True)
+
+    async def ask_capture_retry(self, capture_id, target, reason):
+        future = asyncio.get_running_loop().create_future()
+        self.capture_decisions[capture_id] = future
+        self.status(f"PHOTO MISSING · {capture_id} · {reason}")
+        self.emit("capture_missing", {"capture_id": capture_id, "target_mm": target,
+                                     "timeout_s": self.capture_timeout_s, "reason": reason})
+        try:
+            return await future
+        finally:
+            self.capture_decisions.pop(capture_id, None)
+
+    async def reset_manual_passes(self):
+        if self.scan:
+            raise RuntimeError("Stop the current pass before resetting the pass set")
+        self.manual_pass_campaign = None
+        self.status("Manual pass set reset")
+
+    def _prepare_manual_pass_campaign(self, config):
+        pass_count = int(config.get("pass_count", 1))
+        spacing_mm = float(config.get("pass_spacing_mm", 200.0))
+        if not 1 <= pass_count <= 100 or not math.isfinite(spacing_mm):
+            raise ValueError("Pass count must be 1–100 and horizontal step must be finite")
+        signature = tuple(config.get(key) for key in
+                          ("start_current", "start", "end", "step", "speed", "settle", "timeout", "output")) + (pass_count, spacing_mm)
+        campaign = self.manual_pass_campaign
+        if campaign is None:
+            session = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            start_mm = self.position["zaber"] if config["start_current"] else config["start"]
+            campaign = {
+                "session": session,
+                "directory": Path(config["output"]).expanduser() / f"session_{session}_multipass",
+                "start_mm": start_mm,
+                "pass_count": pass_count,
+                "spacing_mm": spacing_mm,
+                "signature": signature,
+                "next_pass": 0,
+                "global_capture_index": 0,
+            }
+            self.manual_pass_campaign = campaign
+        elif campaign["signature"] != signature:
+            raise RuntimeError("Pass settings changed; reset the pass set before starting a new one")
+        if campaign["next_pass"] >= campaign["pass_count"]:
+            raise RuntimeError("All vertical passes are complete; reset to start another pass set")
+        return campaign
+
     async def record(self, config):
         if self.scan or self.detecting or self.homing or self.loop_demo_running or self.loop_demo_starting:
             raise RuntimeError("An operation is already active")
         if not self.phone or "zaber" not in self.connected or not self.zaber_homed:
             raise RuntimeError("Connect GridCapture and home the Zaber first")
-        start = self.position["zaber"] if config["start_current"] else config["start"]
-        targets = scan_positions(start, config["end"], config["step"])
+        if config.get("require_pine") and not {"pine1", "pine2"}.issubset(self.connected):
+            raise RuntimeError("PINE II is selected as a required device but is disconnected")
         if not all(math.isfinite(config[k]) for k in ("speed", "settle", "timeout")) or config["speed"] <= 0 or config["settle"] < 0 or config["timeout"] <= 0:
             raise ValueError("Invalid speed, settle time or timeout")
-        await self.stop()
+        campaign = self._prepare_manual_pass_campaign(config)
+        targets = scan_positions(campaign["start_mm"], config["end"], config["step"])
+        pass_index = campaign["next_pass"]
+        pass_offset_mm = pass_index * campaign["spacing_mm"]
+        pass_offset_cm = pass_offset_mm / 10.0
+        # Alternate direction so every pass starts where the previous one ended.
+        if pass_index % 2:
+            targets.reverse()
+        if not config.get("_continuation"):
+            await self.stop()
         self.scan = asyncio.current_task()
         self.emit("busy", True)
-        session = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        directory = Path(config["output"]).expanduser() / f"session_{session}"
-        try:
-            (directory / "images").mkdir(parents=True)
-            (directory / "metadata").mkdir()
-            self.status(f"Saving scan to {directory.resolve()}")
-            if not self.demo:
-                from zaber_motion import Units
-                await self.serial(self.axis.settings.set, "maxspeed", config["speed"], Units.VELOCITY_MILLIMETRES_PER_SECOND)
-            for index, target in enumerate(targets):
+        self.scan_active = True
+        self.emit("scan_state", True)
+        session = campaign["session"]
+        directory = campaign["directory"]
+        global_capture_index = campaign["global_capture_index"]
+        pending_captures = []
+        self.capture_timeout_s = config["timeout"]
+
+        async def request_photo(index, target, attempt=0):
+            capture_id = f"{session}-p{pass_index:02d}-{index:05d}"
+            if attempt:
+                capture_id += f"-r{attempt}"
+            job = CaptureJob(capture_id, directory)
+            self.capture_jobs[capture_id] = job
+            command = {"type": "capture", "capture_id": capture_id,
+                       "target_position_mm": target,
+                       "measured_position_mm": self.position["zaber"],
+                       "pass_index": pass_index,
+                       "pass_capture_index": index,
+                       "global_capture_index": global_capture_index + index,
+                       "x_offset_cm": pass_offset_cm,
+                       "x_offset_m": pass_offset_cm / 100.0,
+                       "sent_at": utc_now()}
+            await self.phone.send(json.dumps(command))
+            return capture_id, command, job, time.monotonic() + config["timeout"]
+
+        async def handle_failed_capture(entry, reason):
+            if not self.demo and self.axis:
+                await self.serial(self.axis.stop, wait_until_idle=False)
+                await self.read_zaber()
+            while True:
+                retry = await self.ask_capture_retry(entry["capture_id"], entry["target"], reason)
+                if not retry:
+                    await save_result(entry["command"], {"success": False, "error": reason})
+                    entry["handled"] = True
+                    return
+                attempt = entry.get("attempt", 0) + 1
+                # Return to the missed frame, capture again, and keep the rest
+                # of the scan paused until the replacement upload is complete.
+                await move_to(entry["target"], check_failures=False)
+                await asyncio.sleep(config["settle"])
+                capture_id, command, job, deadline = await request_photo(
+                    entry["index"], entry["target"], attempt
+                )
+                entry.update(capture_id=capture_id, command=command, job=job,
+                             deadline=deadline, attempt=attempt)
+                try:
+                    await await_capture_future(job.exposed, min(5., config["timeout"]), "exposure")
+                    await await_capture_future(job.ready, config["timeout"], "camera ready")
+                    result = await await_capture_future(
+                        job.result, max(0., deadline - time.monotonic()), "photo upload"
+                    )
+                except Exception as exc:
+                    reason = str(exc)
+                    continue
+                if result.get("success"):
+                    await save_result(command, result)
+                    entry["handled"] = True
+                    return
+                reason = result.get("error") or "iPhone reported capture failure"
+
+        async def pending_failure():
+            now = time.monotonic()
+            for entry in pending_captures:
+                if entry["handled"]:
+                    continue
+                job = entry["job"]
+                if job.result.done():
+                    try:
+                        result = job.result.result()
+                    except Exception as exc:
+                        return entry, str(exc) or "Photo upload failed"
+                    if not result.get("success"):
+                        return entry, result.get("error") or "iPhone reported capture failure"
+                    continue
+                if now >= entry["deadline"]:
+                    return entry, "Photo/upload timeout"
+            return None
+
+        async def move_to(target_mm, check_failures=True):
+            while True:
+                interrupted = False
                 if self.demo:
-                    self.position["zaber"] = target
+                    self.position["zaber"] = target_mm
                 else:
-                    await self.serial(self.axis.move_absolute, target, Units.LENGTH_MILLIMETRES, wait_until_idle=False)
+                    await self.serial(self.axis.move_absolute, target_mm,
+                                      Units.LENGTH_MILLIMETRES, wait_until_idle=False)
                     async with asyncio.timeout(300):
                         while await self.serial(self.axis.is_busy):
                             await self.read_zaber()
                             self.emit("positions", dict(self.position))
                             await asyncio.sleep(.1)
-                    await self.read_zaber()
+                            failure = await pending_failure() if check_failures else None
+                            if failure:
+                                await self.serial(self.axis.stop, wait_until_idle=False)
+                                await self.read_zaber()
+                                await handle_failed_capture(*failure)
+                                interrupted = True
+                                break
+                    if not interrupted:
+                        await self.read_zaber()
+                if interrupted:
+                    continue
+                failure = await pending_failure() if check_failures else None
+                if failure:
+                    await handle_failed_capture(*failure)
+                    continue
+                self.emit("positions", dict(self.position))
+                return
+
+        async def await_capture_future(future, timeout, description):
+            try:
+                async with asyncio.timeout(timeout):
+                    return await asyncio.shield(future)
+            except TimeoutError:
+                raise RuntimeError(f"Timed out waiting for iPhone {description}")
+
+        async def save_result(command, result):
+            with (directory / "manifest.jsonl").open("a") as log:
+                log.write(json.dumps({**command, "iphone_result": result,
+                                      "ack_received_at": utc_now()}) + "\n")
+
+        continuing = False
+        try:
+            (directory / "images").mkdir(parents=True, exist_ok=True)
+            (directory / "metadata").mkdir(exist_ok=True)
+            if pass_index == 0:
+                self.emit("session_started", {"directory": str(directory)})
+            self.status(f"Saving pass {pass_index + 1}/{campaign['pass_count']} to {directory.resolve()} · x={pass_offset_mm:.1f} mm")
+            if not self.demo:
+                from zaber_motion import Units
+                await self.serial(self.axis.settings.set, "maxspeed", config["speed"], Units.VELOCITY_MILLIMETRES_PER_SECOND)
+            current_target = None
+            for index, target in enumerate(targets):
+                if current_target != target:
+                    await move_to(target)
+                    current_target = target
                 await asyncio.sleep(config["settle"])
-                command = {"type": "capture", "capture_id": f"{session}-{index:05d}",
-                           "target_position_mm": target, "measured_position_mm": self.position["zaber"], "sent_at": utc_now()}
-                await self.phone.send(json.dumps(command))
-                result = await receive_capture_result(self.inbox, command["capture_id"], config["timeout"], directory)
-                with (directory / "manifest.jsonl").open("a") as log:
-                    log.write(json.dumps({**command, "iphone_result": result, "ack_received_at": utc_now()}) + "\n")
-                if not result.get("success"):
-                    raise RuntimeError(result.get("error", "Capture failed"))
-                self.emit("progress", (index + 1, len(targets)))
-            await self.phone.send(json.dumps({"type": "scan_complete", "captures": len(targets)}))
-            self.status(f"Scan complete: {len(targets)} photos in {directory}")
+                capture_id, command, job, deadline = await request_photo(index, target)
+                capture_entry = {"index": index, "target": target,
+                                 "capture_id": capture_id, "command": command,
+                                 "job": job, "deadline": deadline,
+                                 "attempt": 0, "handled": False}
+                pending_captures.append(capture_entry)
+                try:
+                    await await_capture_future(
+                        job.exposed, min(5., config["timeout"]), "exposure signal"
+                    )
+                    exposed_ok = True
+                except Exception as exc:
+                    exposed_ok = False
+                    reason = str(exc)
+                    await handle_failed_capture(capture_entry, reason)
+                    capture_id, command, job, deadline = (
+                        capture_entry["capture_id"], capture_entry["command"],
+                        capture_entry["job"], capture_entry["deadline"]
+                    )
+
+                next_target = targets[index + 1] if index + 1 < len(targets) else None
+                if exposed_ok and next_target is not None:
+                    # The iPhone has exposed the sensor; move while it finishes
+                    # processing and uploading the full-resolution image.
+                    await move_to(next_target)
+                    current_target = next_target
+                    self.emit("progress", (index + 1, len(targets)))
+
+                # Wait only until the iPhone finishes its local save, never for
+                # the full-resolution network upload. This prevents overlapping
+                # camera requests while allowing upload and stage motion to overlap.
+                camera_ready = True
+                try:
+                    await await_capture_future(job.ready, config["timeout"], "camera ready")
+                except Exception as exc:
+                    reason = str(exc)
+                    camera_ready = False
+
+                if not camera_ready:
+                    raise RuntimeError("iPhone did not report camera ready; pass stopped before the next capture")
+                if next_target is not None and current_target != next_target:
+                    await move_to(next_target)
+                    current_target = next_target
+                if next_target is None:
+                    self.emit("progress", (index + 1, len(targets)))
+
+            # Full-resolution transfers continue in the background while the
+            # stage and camera advance. Drain their acknowledgements after motion.
+            for entry in pending_captures:
+                if entry["handled"]:
+                    continue
+                index, target = entry["index"], entry["target"]
+                capture_id, command, job, deadline = (entry["capture_id"], entry["command"],
+                                                       entry["job"], entry["deadline"])
+                try:
+                    remaining = max(0., deadline - time.monotonic())
+                    result = await await_capture_future(job.result, remaining, "photo upload")
+                except Exception as exc:
+                    result = {"success": False, "error": str(exc) or "photo/upload timeout"}
+                while not result.get("success"):
+                    reason = result.get("error") or "iPhone reported capture failure"
+                    retry = await self.ask_capture_retry(capture_id, target, reason)
+                    if not retry:
+                        await save_result(command, result)
+                        break
+                    if current_target != target:
+                        await move_to(target)
+                        current_target = target
+                    await asyncio.sleep(config["settle"])
+                    capture_id, command, job, deadline = await request_photo(
+                        index, target, entry.get("attempt", 0) + 1
+                    )
+                    entry.update(capture_id=capture_id, command=command, job=job,
+                                 deadline=deadline, attempt=entry.get("attempt", 0) + 1)
+                    try:
+                        await await_capture_future(job.exposed, config["timeout"], "exposure")
+                        await await_capture_future(job.ready, config["timeout"], "camera ready")
+                        result = await await_capture_future(job.result, config["timeout"], "photo upload")
+                    except Exception as exc:
+                        result = {"success": False, "error": str(exc)}
+                if result.get("success"):
+                    await save_result(command, result)
+                    width = result.get("actual_image_width")
+                    height = result.get("actual_image_height")
+                    if width and height:
+                        requested = (result.get("requested_image_width"),
+                                     result.get("requested_image_height"))
+                        actual = (width, height)
+                        tag = "" if actual == requested else " · RESOLUTION MISMATCH"
+                        self.status(f"PHOTO SAVED · {width} × {height} px{tag}")
+            campaign["next_pass"] += 1
+            campaign["global_capture_index"] += len(targets)
+            completed = campaign["next_pass"]
+            all_complete = completed == campaign["pass_count"]
+            if not all_complete:
+                self.pass_continue_future = asyncio.get_running_loop().create_future()
+            self.emit("pass_complete", {"completed": completed,
+                                         "total": campaign["pass_count"],
+                                         "offset_cm": pass_offset_cm,
+                                         "offset_mm": pass_offset_mm,
+                                         "directory": str(directory),
+                                         "all_complete": all_complete})
+            self.status(f"Pass {completed}/{campaign['pass_count']} complete · {len(targets)} photos · x={pass_offset_mm:.1f} mm")
+            if self.phone:
+                await self.phone.send(json.dumps({"type": "pass_complete",
+                                                  "completed": completed,
+                                                  "total": campaign["pass_count"]}))
+            if all_complete:
+                await self.phone.send(json.dumps({"type": "scan_complete",
+                                                  "captures": campaign["global_capture_index"],
+                                                  "passes": completed}))
+                self.manual_pass_campaign = None
+            else:
+                await self.pass_continue_future
+                self.pass_continue_future = None
+                self.scan = None
+                continuing = True
+                await self.record({**config, "_continuation": True})
         finally:
             self.scan = None
             await self.stop()
-            # Late upload packets cannot contaminate a subsequent scan.
+            if not continuing:
+                self.scan_active = False
+                self.emit("scan_state", False)
+            if self.pass_continue_future is not None and not self.pass_continue_future.done():
+                self.pass_continue_future.cancel()
+            self.pass_continue_future = None
             if self.phone:
-                await self.phone.close(code=1000, reason="Scan ended; reconnect for next scan")
+                try:
+                    await self.phone.send(json.dumps({"type": "scan_idle"}))
+                except Exception:
+                    pass
+            # Keep the passive iPhone connected. It is controlled by the user and
+            # should continue to provide its live camera after a pass.
 
     async def close(self):
         await self.stop()

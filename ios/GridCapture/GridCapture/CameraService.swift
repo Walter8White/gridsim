@@ -145,10 +145,13 @@ final class CameraService: NSObject, ObservableObject {
         }
         resolutions = Array(Set(next.formats.flatMap { $0.supportedMaxPhotoDimensions }.map { PhotoDimensions(width: $0.width, height: $0.height) })).sorted { $0.pixels < $1.pixels }
         guard let maximum = resolutions.last else { throw CameraError.problem("No supported photo dimensions.") }
-        output.maxPhotoDimensions = CMVideoDimensions(width: maximum.width, height: maximum.height)
+        let landscape12MP = best.supportedMaxPhotoDimensions.first {
+            $0.width == 4032 && $0.height == 3024
+        }.map { PhotoDimensions(width: $0.width, height: $0.height) } ?? maximum
+        output.maxPhotoDimensions = CMVideoDimensions(width: landscape12MP.width, height: landscape12MP.height)
         output.maxPhotoQualityPrioritization = .quality
         output.isAutoDeferredPhotoDeliveryEnabled = false
-        resolutionID = maximum.id
+        resolutionID = landscape12MP.id
         if next.isFocusModeSupported(.continuousAutoFocus) { next.focusMode = .continuousAutoFocus }
         if next.isExposureModeSupported(.continuousAutoExposure) { next.exposureMode = .continuousAutoExposure }
         if next.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { next.whiteBalanceMode = .continuousAutoWhiteBalance }
@@ -348,7 +351,7 @@ final class CameraService: NSObject, ObservableObject {
             white_balance_gains: [gains.redGain, gains.greenGain, gains.blueGain], white_balance_temperature: temperature.temperature, white_balance_tint: temperature.tint)
     }
 
-    func capture(command: CaptureCommand = CaptureCommand(captureID: UUID().uuidString, targetPositionMM: nil, measuredPositionMM: nil), motion: MotionSample, completion: ((Result<CaptureRecord, Error>) -> Void)? = nil) {
+    func capture(command: CaptureCommand = CaptureCommand(captureID: UUID().uuidString, targetPositionMM: nil, measuredPositionMM: nil), motion: MotionSample, onExposure: (() -> Void)? = nil, completion: ((Result<CaptureRecord, Error>) -> Void)? = nil) {
         guard state == .ready, var metadata = snapshot() else { completion?(.failure(CameraError.problem("Camera is not ready."))); return }
         if metadata.selected_resolution.requiresDeferredDelivery && !output.isAutoDeferredPhotoDeliveryEnabled {
             completion?(.failure(CameraError.problem("Select 24 MP in Camera settings to enable Photos processing.")))
@@ -383,6 +386,7 @@ final class CameraService: NSObject, ObservableObject {
             Task { @MainActor in
                 if let current = self?.snapshot() { metadata = current }
                 metadata.timestamp_unix = exposureDate.timeIntervalSince1970
+                onExposure?()
             }
         }) { [weak self] result in
             Task { @MainActor in
@@ -495,14 +499,16 @@ nonisolated private final class PreviewDelegate: NSObject, AVCaptureVideoDataOut
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard CMTimeGetSeconds(timestamp - lastFrame) >= (1.0 / 30.0),
+        // Prioritize a responsive remote preview; still-photo dimensions and
+        // quality remain controlled separately by AVCapturePhotoOutput.
+        guard CMTimeGetSeconds(timestamp - lastFrame) >= (1.0 / 20.0),
               let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastFrame = timestamp
         let image = CIImage(cvPixelBuffer: buffer)
-        let scale = min(1, 800 / max(image.extent.width, image.extent.height))
+        let scale = min(1, 640 / max(image.extent.width, image.extent.height))
         let scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         guard let cgImage = context.createCGImage(scaled, from: scaled.extent),
-              let data = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.5) else { return }
+              let data = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.35) else { return }
         deliver(data)
     }
 }

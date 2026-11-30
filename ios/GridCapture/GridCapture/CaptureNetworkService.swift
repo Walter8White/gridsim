@@ -19,16 +19,40 @@ final class CaptureNetworkService: ObservableObject {
     private var manuallyDisconnected = false
     private var previewEnabled = false
     private var previewSending = false
+    private var previewGeneration = 0
+    private var previewSocket: URLSessionWebSocketTask?
+    private var previewOutboundTail: Task<Void, Never>?
+    private var outboundTail: Task<Void, Never>?
+
+    private func enqueueSend(_ operation: @escaping @MainActor (URLSessionWebSocketTask) async -> Void) {
+        guard let socket else { return }
+        let previous = outboundTail
+        outboundTail = Task {
+            await previous?.value
+            await operation(socket)
+        }
+    }
+
+    private func enqueuePreviewSend(_ operation: @escaping @MainActor (URLSessionWebSocketTask) async -> Void) {
+        guard let previewSocket else { return }
+        let generation = previewGeneration
+        let previous = previewOutboundTail
+        previewOutboundTail = Task {
+            await previous?.value
+            guard generation == previewGeneration else { return }
+            await operation(previewSocket)
+        }
+    }
 
     func sendPreview(_ jpeg: Data) {
-        guard previewEnabled, state == .connected, !previewSending, let socket else { return }
+        guard previewEnabled, state == .connected, !previewSending, previewSocket != nil else { return }
         previewSending = true
-        Task {
-            defer { previewSending = false }
+        enqueuePreviewSend { [generation = previewGeneration] previewSocket in
+            defer { if generation == previewGeneration { previewSending = false } }
             do {
                 let data = try JSONSerialization.data(withJSONObject: ["type": "preview", "jpeg": jpeg.base64EncodedString()])
                 guard let text = String(data: data, encoding: .utf8) else { return }
-                try await socket.send(.string(text))
+                try await previewSocket.send(.string(text))
             } catch { }
         }
     }
@@ -77,10 +101,21 @@ final class CaptureNetworkService: ObservableObject {
         }
 
         state = .connecting
+        previewGeneration &+= 1
+        previewSending = false
+        previewOutboundTail = nil
         message = "Connecting to \(url.host ?? address)…"
         let socket = URLSession.shared.webSocketTask(with: url)
         self.socket = socket
         socket.resume()
+        if var previewComponents = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            previewComponents.path = "/preview"
+            if let previewURL = previewComponents.url {
+                let previewSocket = URLSession.shared.webSocketTask(with: previewURL)
+                self.previewSocket = previewSocket
+                previewSocket.resume()
+            }
+        }
         receiveTask = Task { [weak self] in
             await self?.receiveLoop(socket: socket)
         }
@@ -95,28 +130,58 @@ final class CaptureNetworkService: ObservableObject {
             reconnectTask = nil
         }
         previewEnabled = false
+        previewGeneration &+= 1
+        previewSending = false
+        previewOutboundTail = nil
         receiveTask?.cancel()
         receiveTask = nil
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
+        previewSocket?.cancel(with: .normalClosure, reason: nil)
+        previewSocket = nil
         state = .disconnected
         message = "Disconnected"
     }
 
     func sendCameraState(_ state: [String: Any]) {
-        guard let socket, self.state == .connected else { return }
+        guard socket != nil, self.state == .connected else { return }
         var payload = state
         payload["type"] = "camera_state"
-        Task {
+        enqueueSend { socket in
             guard let data = try? JSONSerialization.data(withJSONObject: payload),
                   let text = String(data: data, encoding: .utf8) else { return }
             try? await socket.send(.string(text))
         }
     }
 
+    func sendCaptureExposed(captureID: String) {
+        sendCaptureSignal("capture_exposed", captureID: captureID)
+    }
+
+    func sendCaptureReady(captureID: String) {
+        sendCaptureSignal("capture_ready", captureID: captureID)
+    }
+
+    private func sendCaptureSignal(_ type: String, captureID: String) {
+        guard state == .connected else { return }
+        let payload: [String: Any] = ["type": type, "capture_id": captureID]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let text = String(data: data, encoding: .utf8) else { return }
+        // Keep timing signals independent of the still-photo upload queue.
+        enqueuePreviewSend { previewSocket in
+            try? await previewSocket.send(.string(text))
+        }
+        // Mirror on the command socket for resilience if /preview has dropped.
+        if let socket {
+            Task { try? await socket.send(.string(text)) }
+        }
+    }
+
     func send(result: Result<CaptureRecord, Error>, captureID: String) {
         guard let socket else { return }
-        Task {
+        let previous = outboundTail
+        outboundTail = Task {
+            await previous?.value
             do {
                 switch result {
                 case .success(let record):

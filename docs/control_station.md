@@ -108,27 +108,68 @@ connections, and exit.
 ## Photo recording
 
 Set a start position (or select current position), end position, positive
-step, travel speed, settle time, upload timeout and output directory. Both
+step, travel speed, settle time, upload timeout and output directory. Defaults
+are **40 mm/s**, **0.1 s** settling and a **60 s** photo/upload timeout. Both
 ascending and descending scans are supported. The endpoint is included even
 if the step does not divide the distance. Scans over 1,000 photos are rejected.
 
+Set **Vertical passes** and the **Manual horizontal step** (200 mm by default),
+then press **Scan One Pass**. The station scans one vertical strip and records
+its pass number and cumulative X offset in the shared session metadata (stored
+in the capture protocol's centimetre fields). Between
+passes, move the horizontal carriage manually and confirm the requested step
+when prompted. **Reset Pass Set** starts a new multi-pass session.
+
 **Start photo scan** requires the phone and Zaber connection (or demo Zaber).
 For each position the station waits for motion to finish, settles, requests
-a still photo, verifies the uploaded JPEG and metadata size/SHA-256, and only
-then moves onward. A failed photo, timeout or disconnection stops the scan.
-The camera preview is routed separately from the capture upload messages.
+a still photo. Once the iPhone confirms sensor exposure, the Zaber starts moving
+to the next position while the full-resolution photo uploads. If the upload is
+missing or fails, the axis stops at the next position and the station asks
+whether to retry. **Yes** returns to the missed position and retries with the
+configured timeout (60 s by default); **No** logs the missing frame and
+continues the scan. The camera preview is routed separately from capture
+uploads.
 
 Files are saved as in the CLI workflow:
 
 ```text
-captures/iphone_zaber/session_<timestamp>/
+captures/concrete_wall/session_<timestamp>/
   images/
   metadata/
   manifest.jsonl
 ```
 
-After completion or cancellation, reconnect GridCapture for the next scan;
-this prevents a late upload from being mistaken for the next scan's photo.
+After completion or cancellation, reconnect GridCapture for the next scan; this
+prevents a late upload from being mistaken for the next scan's photo. The
+completed session can then be selected in **Frame View**.
+
+## Image processing and Frame View
+
+The image-processing controls live below the scan controls in **Photo
+recording**. The newest completed session under `captures/concrete_wall` is
+selected when the station starts. **Multi-view inpainting** runs locally in a
+background worker. Its progress and errors appear in the processing log. The
+output is created automatically at
+`captures/concrete_wall/processed/<session>_mvi/`; originals are not modified.
+
+**Frame View** is for inspection. It replaces the live camera panel with the
+complete capture gallery. Frames are arranged in order, starting at the upper
+right and continuing right-to-left, then top-to-bottom. Use **Original frames**
+or **Processed frames** to switch sets; select a thumbnail to inspect it in the
+left pane.
+
+When processing completes, **Run Pix4D** launches the repository's existing
+PIX4Dengine calibration and densification workflow on the processed set. It
+uses the latest configured number of frames (18 by default), and can pass no
+position priors or the recorded Zaber positions. Pix4D credentials must be
+available in the station's environment as `CLIENT_ID`, `CLIENT_SECRET`, and
+`LICENSE_KEY`; SDK installation and license access are required. Pix4D runs
+only when the button is pressed. Its console output and errors are streamed to
+the Photo recording processing log.
+
+The inpainting is an initial planar-facade method. Review its post-processing
+frames, masks, and `multiview_report.json` before using the result as a final
+photogrammetry input.
 The existing multi-pass CLI remains available for scans with manual horizontal
 offsets. The desktop recording tab currently runs one vertical pass.
 

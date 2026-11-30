@@ -37,7 +37,9 @@ struct ContentView: View {
                 }
             }
             network.onCaptureCommand = { command in
-                camera.capture(command: command, motion: motion.sample) { result in
+                camera.capture(command: command, motion: motion.sample,
+                               onExposure: { network.sendCaptureExposed(captureID: command.captureID) }) { result in
+                    network.sendCaptureReady(captureID: command.captureID)
                     network.send(result: result, captureID: command.captureID)
                 }
             }
