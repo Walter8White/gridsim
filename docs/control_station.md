@@ -60,13 +60,20 @@ stop requesting motion. Tab changes and application focus loss also release
 all dials. Mouse wheel and keyboard input cannot latch a jog demand.
 
 The Zaber is shown as a vertical linear slider, with **0 mm at the top** and
-**1500 mm at the bottom**. Hold and drag to continuously track the slider
-position with a position-feedback PID loop. On release, the last slider
-setpoint stays active: the stage continues toward it and holds that position.
+the configured travel maximum at the bottom. Hold and drag to update the
+target; the Zaber's built-in position controller executes absolute moves. The station only sends
+an updated target after it changes by 1 mm, then sends the final target on
+release. Positions within 0.5 mm are accepted, avoiding repeated correction
+moves. On release, the last slider setpoint stays active and the stage holds
+that position.
 **STOP ALL / Esc** stops motion and clears the hold. Slider resolution is
-**0.1 mm**. This assumes the stage is calibrated so its usable travel is
-0–1500 mm. Each motor has its own speed field: **0.001–100 mm/s** for Zaber
-and **1–100% controller speed** for each PINE motor, initially set to 1.
+**0.1 mm**. On connection, the station reads the Zaber's configured
+`limit.min` and `limit.max` and sets the slider and scan range to that actual
+travel. The Zaber is mounted end-for-end, so station 0 mm maps to the device's `limit.max`
+and the station's maximum maps to `limit.min`. The Zaber speed starts at
+**10 mm/s**. Each motor has its own
+speed field: **0.001–100 mm/s** for Zaber and **1–100% controller speed** for
+each PINE motor, initially set to 1.
 The PINE circular controls now drag position targets in raw controller units;
 the latest target remains active after release. They send absolute `MPS`
 position commands and let PINE execute each move. This is not a host-side PID:

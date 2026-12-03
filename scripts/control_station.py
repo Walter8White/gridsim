@@ -236,6 +236,7 @@ class LinearAxis(QSlider):
     """Fine absolute-position target while held; zero at the top."""
     def __init__(self):
         super().__init__(Qt.Orientation.Vertical)
+        self.travel_mm = 1500.
         self.setRange(0, 15000)  # 0.1 mm per slider step
         self.setInvertedAppearance(True)
         self.setTickPosition(QSlider.TickPosition.TicksBothSides)
@@ -244,9 +245,16 @@ class LinearAxis(QSlider):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.held = False
 
+    def set_travel_mm(self, travel_mm):
+        self.travel_mm = max(.1, float(travel_mm))
+        maximum = max(1, int(self.travel_mm * 10))
+        self.setRange(0, maximum)
+        self.setTickInterval(max(1, maximum // 6))
+        self.setValue(min(self.value(), maximum))
+
     def update_target(self, event):
         fraction = (event.position().y() - 12) / max(1, self.height() - 24)
-        self.setValue(round(max(0., min(1., fraction)) * 15000))
+        self.setValue(round(max(0., min(1., fraction)) * self.maximum()))
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -398,7 +406,8 @@ class Window(QMainWindow):
                 column.addWidget(target_readout)
                 self.pine_target_labels[key] = target_readout
             if key == "zaber":
-                column.addWidget(QLabel("0 mm"), alignment=Qt.AlignmentFlag.AlignHCenter)
+                self.zaber_min_label = QLabel("0 mm")
+                column.addWidget(self.zaber_min_label, alignment=Qt.AlignmentFlag.AlignHCenter)
             dial = LinearAxis() if key == "zaber" else JogDial()
             dial.valueChanged.connect(lambda _, k=key: self.send_jog(k))
             if key == "zaber":
@@ -408,7 +417,8 @@ class Window(QMainWindow):
                 dial.sliderReleased.connect(lambda k=key: self.release_pine_target(k))
             column.addWidget(dial, alignment=Qt.AlignmentFlag.AlignHCenter)
             if key == "zaber":
-                column.addWidget(QLabel("1500 mm"), alignment=Qt.AlignmentFlag.AlignHCenter)
+                self.zaber_max_label = QLabel("1500 mm")
+                column.addWidget(self.zaber_max_label, alignment=Qt.AlignmentFlag.AlignHCenter)
                 self.zaber_target_label = QLabel("TARGET · — mm")
                 column.addWidget(self.zaber_target_label)
             self.dials[key] = dial
@@ -417,7 +427,7 @@ class Window(QMainWindow):
             if key == "zaber":
                 speed.setDecimals(3)
                 speed.setSingleStep(.1)
-            speed.setValue(40 if key == "zaber" else 1)
+            speed.setValue(10 if key == "zaber" else 1)
             speed.setSuffix(" mm/s" if key == "zaber" else " %")
             speed.valueChanged.connect(lambda value, k=key: self.bridge.submit("set_speed", k, value))
             self.speeds[key] = speed
@@ -1206,6 +1216,15 @@ class Window(QMainWindow):
         elif kind == "scan_state":
             self.scan_active = bool(value)
             self.refresh()
+        elif kind == "zaber_travel":
+            travel_mm = max(.1, float(value))
+            self.dials["zaber"].set_travel_mm(travel_mm)
+            self.zaber_max_label.setText(f"{travel_mm:.1f} mm")
+            for key in ("start", "end"):
+                field = self.fields[key]
+                field.setRange(0, travel_mm)
+                if field.value() > travel_mm:
+                    field.setValue(travel_mm)
         elif kind == "phone":
             self.phone = value
             if value:

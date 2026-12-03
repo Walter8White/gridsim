@@ -13,6 +13,10 @@ from pathlib import Path
 from capture_common import _atomic, _filename, _payload, positions, utc_now
 from pine2_ble import find_pine, CHARACTERISTIC_UUID
 
+ZABER_TRAVEL_MM = 1500.0
+ZABER_POSITION_TOLERANCE_MM = 0.5
+ZABER_TARGET_UPDATE_MM = 1.0
+
 
 class CaptureInbox:
     def __init__(self):
@@ -61,6 +65,9 @@ class Station:
         self.zaber = None
         self.zaber_port = None
         self.zaber_homed = False
+        self.zaber_device_min_mm = 0.
+        self.zaber_device_max_mm = ZABER_TRAVEL_MM
+        self.zaber_travel_mm = ZABER_TRAVEL_MM
         self.axis = None
         self.phone = None
         self.preview_phone = None
@@ -94,15 +101,21 @@ class Station:
         self.zaber_tracking = False
         self.zaber_velocity_jog = False
         self.zaber_target_updated = 0.
-        self.zaber_integral = 0.
-        self.zaber_previous_error = None
-        self.zaber_control_time = time.monotonic()
         self.zaber_configured_speed = None
+        self.zaber_last_commanded_target = None
+        self.zaber_force_target_update = False
         self.motion_epoch = 0
-        self.speeds = {"pine1": 1, "pine2": 1, "zaber": 40.}
+        self.speeds = {"pine1": 1, "pine2": 1, "zaber": 10.}
 
     def status(self, message):
         self.emit("status", message)
+
+    def zaber_device_to_station_mm(self, position_mm):
+        """Reflect device coordinates because the Zaber is mounted end-for-end."""
+        return self.zaber_device_max_mm - float(position_mm)
+
+    def zaber_station_to_device_mm(self, position_mm):
+        return self.zaber_device_max_mm - float(position_mm)
 
     async def set_camera_setting(self, settings):
         if not self.phone:
@@ -375,10 +388,24 @@ class Station:
                                 self.zaber = result
                                 self.zaber_port = candidate
                                 self.axis = result.devices[0].get_axis(1)
+                                from zaber_motion import Units
+                                self.zaber_device_min_mm = await self.serial(
+                                    self.axis.settings.get, "limit.min", Units.LENGTH_MILLIMETRES
+                                )
+                                self.zaber_device_max_mm = await self.serial(
+                                    self.axis.settings.get, "limit.max", Units.LENGTH_MILLIMETRES
+                                )
+                                self.zaber_travel_mm = (
+                                    self.zaber_device_max_mm - self.zaber_device_min_mm
+                                )
+                                if (not math.isfinite(self.zaber_travel_mm)
+                                        or self.zaber_travel_mm <= 0):
+                                    raise RuntimeError("Zaber reported invalid travel limits")
                                 await self.read_zaber()
                                 self.zaber_homed = await self.serial(self.axis.is_homed)
                                 self.connected.add("zaber")
                                 self.emit("zaber_homed", self.zaber_homed)
+                                self.emit("zaber_travel", self.zaber_travel_mm)
                                 self.last_detection_errors.pop("zaber", None)
                                 self.status(f"Zaber connected · {candidate} · " + ("homed" if self.zaber_homed else "home required"))
                                 break
@@ -409,6 +436,7 @@ class Station:
             self.detecting = False
             self.emit("connected", sorted(self.connected))
             self.emit("positions", dict(self.position))
+            self.emit("zaber_travel", self.zaber_travel_mm)
             self.emit("connection_details", {"pine": self.pine_address, "zaber": self.zaber_port})
             pine_state = "connected" if {"pine1", "pine2"}.issubset(self.connected) else "disconnected"
             zaber_state = "disconnected" if "zaber" not in self.connected else "homed" if self.zaber_homed else "connected · home required"
@@ -427,7 +455,8 @@ class Station:
 
     async def read_zaber(self):
         from zaber_motion import Units
-        self.position["zaber"] = await self.serial(self.axis.get_position, Units.LENGTH_MILLIMETRES)
+        device_position = await self.serial(self.axis.get_position, Units.LENGTH_MILLIMETRES)
+        self.position["zaber"] = self.zaber_device_to_station_mm(device_position)
         return self.position["zaber"]
 
     def set_speed(self, key, value):
@@ -453,14 +482,11 @@ class Station:
         self.emit("pine_target", {"key": key, "target": target})
 
     def set_zaber_target(self, target):
-        if not math.isfinite(target) or not 0 <= target <= 1500:
-            raise ValueError("Zaber target must be between 0 and 1500 mm")
+        if not math.isfinite(target) or not 0 <= target <= self.zaber_travel_mm:
+            raise ValueError(f"Zaber target must be between 0 and {self.zaber_travel_mm:g} mm")
         if "zaber" not in self.connected or not self.zaber_homed or self.scan or self.detecting or self.homing:
             return
         target = float(target)
-        if self.zaber_target is None or abs(target - self.zaber_target) > .001:
-            self.zaber_integral = 0.
-            self.zaber_previous_error = None
         self.zaber_velocity_jog = False
         self.demands["zaber"] = (1., time.monotonic())
         self.zaber_target = target
@@ -474,10 +500,8 @@ class Station:
         self.zaber_tracking = False
         self.zaber_velocity_jog = False
         self.demands["zaber"] = (0., time.monotonic())
-        self.zaber_integral = 0.
-        self.zaber_previous_error = None
+        self.zaber_force_target_update = True
         self.zaber_target_updated = time.monotonic()
-        self.zaber_control_time = self.zaber_target_updated
 
     def jog(self, key, value):
         if not math.isfinite(value):
@@ -489,8 +513,8 @@ class Station:
             self.zaber_target = None
             self.zaber_tracking = False
             self.zaber_velocity_jog = bool(value)
-            self.zaber_integral = 0.
-            self.zaber_previous_error = None
+            self.zaber_last_commanded_target = None
+            self.zaber_force_target_update = False
         self.demands[key] = (max(-1., min(1., value)), time.monotonic())
 
     async def watch_deadman(self):
@@ -516,12 +540,13 @@ class Station:
             self.zaber_configured_speed = limit
         if epoch != self.motion_epoch:
             return
-        if abs(velocity - self.zaber_speed) >= .15:
-            await self.serial(self.axis.move_velocity, velocity, Units.VELOCITY_MILLIMETRES_PER_SECOND)
-            self.zaber_speed = velocity
+        device_velocity = -velocity
+        if abs(device_velocity - self.zaber_speed) >= .15:
+            await self.serial(self.axis.move_velocity, device_velocity, Units.VELOCITY_MILLIMETRES_PER_SECOND)
+            self.zaber_speed = device_velocity
 
     async def update_zaber_servo(self, epoch):
-        """PID position follower; sends velocity updates, not repeated absolute moves."""
+        """Track a target with the Zaber's built-in position controller."""
         if self.demo:
             if self.zaber_velocity_jog:
                 value, stamp = self.demands.get("zaber", (0., 0.))
@@ -541,21 +566,36 @@ class Station:
         if target is None:
             await self.set_zaber_velocity(0., epoch)
             return
-        now = time.monotonic()
-        dt = min(.25, max(.01, now - self.zaber_control_time))
-        self.zaber_control_time = now
         error = target - self.position["zaber"]
-        derivative = 0. if self.zaber_previous_error is None else (error - self.zaber_previous_error) / dt
-        self.zaber_previous_error = error
-        if abs(error) <= .05:
-            self.zaber_integral = 0.
-            velocity = 0.
-        else:
-            self.zaber_integral += error * dt
-            integral_limit = self.speeds["zaber"] / (10. * .12)
-            self.zaber_integral = max(-integral_limit, min(integral_limit, self.zaber_integral))
-            velocity = 2.0 * error + .12 * self.zaber_integral + .08 * derivative
-        await self.set_zaber_velocity(velocity, epoch)
+        if abs(error) <= ZABER_POSITION_TOLERANCE_MM:
+            previous_target = self.zaber_last_commanded_target
+            if (previous_target is not None
+                    and abs(previous_target - target) > ZABER_POSITION_TOLERANCE_MM):
+                await self.serial(self.axis.stop, wait_until_idle=False)
+                self.zaber_last_commanded_target = target
+            self.zaber_force_target_update = False
+            return
+
+        speed_changed = self.zaber_configured_speed != self.speeds["zaber"]
+        target_changed = (
+            self.zaber_last_commanded_target is None
+            or abs(target - self.zaber_last_commanded_target) >= ZABER_TARGET_UPDATE_MM
+            or self.zaber_force_target_update
+        )
+        if not (speed_changed or target_changed) or epoch != self.motion_epoch:
+            return
+
+        from zaber_motion import Units
+        if speed_changed:
+            await self.serial(self.axis.settings.set, "maxspeed", self.speeds["zaber"],
+                              Units.VELOCITY_MILLIMETRES_PER_SECOND)
+            self.zaber_configured_speed = self.speeds["zaber"]
+        if epoch != self.motion_epoch:
+            return
+        await self.serial(self.axis.move_absolute, self.zaber_station_to_device_mm(target),
+                          Units.LENGTH_MILLIMETRES, wait_until_idle=False)
+        self.zaber_last_commanded_target = target
+        self.zaber_force_target_update = False
 
     async def tick(self):
         while True:
@@ -634,8 +674,8 @@ class Station:
         self.zaber_target = None
         self.zaber_tracking = False
         self.zaber_velocity_jog = False
-        self.zaber_integral = 0.
-        self.zaber_previous_error = None
+        self.zaber_last_commanded_target = None
+        self.zaber_force_target_update = False
         if self.scan and self.scan is not asyncio.current_task():
             task = self.scan
             task.cancel()
@@ -739,7 +779,8 @@ class Station:
                     for key, motor in zip(("pine1", "pine2"), self.motor_ports):
                         await self.pine_command("MPS", motor, pine_targets[key], self.speeds[key])
                         self.pine_commanded_targets[key] = pine_targets[key]
-                    await self.serial(self.axis.move_absolute, endpoint, Units.LENGTH_MILLIMETRES, wait_until_idle=False)
+                    await self.serial(self.axis.move_absolute, self.zaber_station_to_device_mm(endpoint),
+                                      Units.LENGTH_MILLIMETRES, wait_until_idle=False)
                     while self.loop_demo_running and epoch == self.motion_epoch:
                         self.position["zaber"] = await self.read_zaber()
                         for key, motor in zip(("pine1", "pine2"), self.motor_ports):
@@ -899,6 +940,8 @@ class Station:
             raise ValueError("Invalid speed, settle time or timeout")
         campaign = self._prepare_manual_pass_campaign(config)
         targets = scan_positions(campaign["start_mm"], config["end"], config["step"])
+        if any(target < 0 or target > self.zaber_travel_mm for target in targets):
+            raise ValueError(f"Scan positions must stay within 0–{self.zaber_travel_mm:g} mm")
         pass_index = campaign["next_pass"]
         pass_offset_mm = pass_index * campaign["spacing_mm"]
         pass_offset_cm = pass_offset_mm / 10.0
@@ -994,7 +1037,7 @@ class Station:
                 if self.demo:
                     self.position["zaber"] = target_mm
                 else:
-                    await self.serial(self.axis.move_absolute, target_mm,
+                    await self.serial(self.axis.move_absolute, self.zaber_station_to_device_mm(target_mm),
                                       Units.LENGTH_MILLIMETRES, wait_until_idle=False)
                     async with asyncio.timeout(300):
                         while await self.serial(self.axis.is_busy):

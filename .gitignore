@@ -41,7 +41,7 @@ xcuserdata/
 *.mcap
 outputs/
 recordings/
-captures/iphone_zaber/
+captures/
 pix4d_outputs/
 processing_results_*/
 
