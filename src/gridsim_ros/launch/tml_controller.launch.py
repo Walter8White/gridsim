@@ -1,4 +1,4 @@
-"""Start the Technosoft TML_LIB bridge on SocketCAN.
+"""Start the Technosoft TML_LIB bridge.
 
 Pass axis_id (configured in the drive) when launching:
   ros2 launch gridsim_ros tml_controller.launch.py axis_id:=127
