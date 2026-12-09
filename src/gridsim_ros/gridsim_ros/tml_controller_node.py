@@ -118,7 +118,7 @@ class TMLControllerNode(Node):
         self.declare_parameter("axis_id", 127)
         self.declare_parameter("speed_iu_per_second", 0.0)
         self.declare_parameter("acceleration_iu_per_second_squared", 0.0)
-        self.declare_parameter("control_period_s", 0.02)
+        self.declare_parameter("control_period_s", 0.05)
         self.declare_parameter("motor_resistance_ohm", 2.14)
         self.declare_parameter("motor_inductance_h", 0.000278)
         self.declare_parameter("motor_ke_v_per_rad_s", 0.02562)
@@ -222,6 +222,7 @@ class TMLControllerNode(Node):
             self._tml._lib.TS_CloseChannel(self._channel)
             raise RuntimeError(f"Invalid TML current scaling factor: {self._current_iu_per_a}")
         self._last_control_time = time.monotonic()
+        self._next_telemetry_warning = 0.0
         self.create_subscription(Int32, "~/move_absolute_iu", self._move_absolute, 10)
         self.create_subscription(Float64, "~/speed_target_rpm", self._set_speed_target, 10)
         self.create_service(SetBool, "~/power", self._set_power)
@@ -374,8 +375,8 @@ class TMLControllerNode(Node):
         dt_s = max(1e-4, now - self._last_control_time)
         self._last_control_time = now
         try:
-            voltage_raw = self._tml.get_int_variable("Voltage_Reference")
-            current_raw = self._tml.get_int_variable("Motor_Current")
+            voltage_raw = self._read_int_variable_with_retry("Voltage_Reference")
+            current_raw = self._read_int_variable_with_retry("Motor_Current")
             current_a = current_raw / self._current_iu_per_a
             self._publish_float(self._voltage_raw_pub, voltage_raw)
             self._publish_float(self._current_pub, current_a)
@@ -402,7 +403,21 @@ class TMLControllerNode(Node):
                 except RuntimeError as stop_exc:
                     self.get_logger().error(f"Failed to disable motor after control fault: {stop_exc}")
             else:
-                self.get_logger().warning(f"Could not read TML motor telemetry: {exc}")
+                if now >= self._next_telemetry_warning:
+                    self._next_telemetry_warning = now + 2.0
+                    self.get_logger().warning(f"Could not read TML motor telemetry: {exc}")
+
+    def _read_int_variable_with_retry(self, name: str) -> int:
+        last_error = None
+        for attempt in range(3):
+            try:
+                return self._tml.get_int_variable(name)
+            except RuntimeError as exc:
+                last_error = exc
+                if "Resource temporarily unavailable" not in str(exc) or attempt == 2:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+        raise RuntimeError(f"Could not read {name}: {last_error}")
 
     @staticmethod
     def _publish_float(publisher: Any, value: float) -> None:
