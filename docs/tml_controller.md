@@ -23,7 +23,7 @@ For a conventional USB-to-RS232 adapter, use `transport:=serial`. For a direct S
 
 Motion commands use **TML internal units**, not millimeters or meters. Send an absolute target as an `std_msgs/msg/Int32` on `/tml_controller_node/move_absolute_iu`. The configured speed and acceleration default to zero, which asks the drive to reuse its previously configured values; set `speed_iu_per_second` and `acceleration_iu_per_second_squared` ROS parameters when those should be specified by the host.
 
-The node does not enable the drive power stage automatically. Explicitly enable it with:
+The node does not enable the drive power stage automatically for position moves. Explicitly enable it with:
 
 ```bash
 ros2 service call /tml_controller_node/power std_srvs/srv/SetBool "{data: true}"
@@ -37,4 +37,31 @@ The supplied `.sw` file is **not downloaded at startup**. Downloading writes the
 ros2 service call /tml_controller_node/download_software std_srvs/srv/Trigger "{}"
 ```
 
-After a successful download, reset or power-cycle the drive to activate its setup table. The connected device has been reached through TML_LIB and its MSR register was read successfully (`0x0201`); no motion command was sent.
+After a successful download, reset or power-cycle the drive to activate its setup table. The connected device has been reached through TML_LIB and its MSR register was read successfully (`0x0201`).
+
+## Back-EMF speed control for the brushed DC motor
+
+The node also implements a host-side speed PID. It estimates motor speed from the drive's `Voltage_Reference` and `Motor_Current` variables using the motor model:
+
+```text
+V_motor ≈ V_bus × Voltage_Reference_IU / 32767
+E = V_motor − R × I − L × dI/dt
+ω_motor = E / Ke
+rpm_output = rpm_motor / gear_ratio
+```
+
+`Voltage_Reference` is a voltage command in TML internal units, so the measured drive bus voltage is required to convert it to volts. The estimate treats the commanded average motor voltage as the motor terminal voltage. The current scaling is read from TML at startup.
+
+Set the measured bus voltage on launch as `drive_supply_voltage_v:=...`; the default is zero and the speed-control service refuses to enable the power stage until it is provided. The current ESM2 screenshot reports 25.537 V:
+
+```bash
+ros2 launch gridsim_ros tml_controller.launch.py axis_id:=127 drive_supply_voltage_v:=25.537
+```
+
+Send the desired **gearbox output** speed in rpm on `/tml_controller_node/speed_target_rpm`. The default target limit is ±5 rpm. `/tml_controller_node/speed_control` (`std_srvs/srv/SetBool`) starts or stops the loop; enabling it also enables the drive power stage. Default current saturation is ±0.1 A, current slew is limited to 0.2 A/s, and software refuses a configured current limit above the motor's 1.08 A continuous rating. The PID output is sent as the online torque/current reference (`EREFT`); the drive's current loop remains enabled.
+
+If the drive reports a latched fault, `/tml_controller_node/reset_fault` (`std_srvs/srv/Trigger`) requests the TML fault reset only while motor power is disabled. It reports the status and error registers afterward; speed control still refuses to start while a fault/error remains.
+
+For a supervised low-current diagnostic only, `allow_comm_error_test:=true` allows the test when the *only* remaining MER bits are the latched serial/CAN communication bits. Fault status and all other error bits still block startup. Leave this option disabled for normal use.
+
+Telemetry topics include `/tml_controller_node/estimated_speed_rpm`, `/tml_controller_node/estimated_motor_speed_rpm`, `/tml_controller_node/estimated_back_emf_v`, `/tml_controller_node/motor_voltage_v`, `/tml_controller_node/motor_current_a`, `/tml_controller_node/current_command_a`, and `/tml_controller_node/voltage_reference_raw`. Back-EMF speed is not observable at standstill, so the service rejects a zero target when starting. The PID is current-bounded and slew-limited for a low-current ramp.
