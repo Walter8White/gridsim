@@ -106,6 +106,11 @@ class Station:
         self.zaber_force_target_update = False
         self.motion_epoch = 0
         self.speeds = {"pine1": 1, "pine2": 1, "zaber": 10.}
+        self.tml_client = None
+        self.tml_available = bool(demo)
+        self.tml_enabled = False
+        self.tml_target_speed_rpm = 0.0
+        self._tml_link_poll_at = 0.0
 
     def status(self, message):
         self.emit("status", message)
@@ -158,6 +163,16 @@ class Station:
             self.status(f"Bonjour unavailable ({exc}); use manual iPhone address")
         self.ticker = asyncio.create_task(self.tick())
         self.watchdog = asyncio.create_task(self.watch_deadman())
+        if self.demo:
+            self.emit("tml_link", True)
+        else:
+            try:
+                from tml_ros_bridge import TmlRosBridge
+                self.tml_client = TmlRosBridge(self.emit)
+                self.emit("tml_link", self.tml_client.available)
+            except Exception as exc:
+                self.status(f"TML ROS connection unavailable: {exc}")
+                self.emit("tml_link", False)
         self.status(f"Listening for GridCapture on port {port}" + (" — DEMO: simulated motors" if self.demo else ""))
 
     async def phone_client(self, socket, _path=None):
@@ -469,6 +484,55 @@ class Station:
         if key in self.pine_commanded_targets:
             self.pine_commanded_targets[key] = None
 
+    def set_tml_target_speed(self, speed_rpm):
+        if not math.isfinite(speed_rpm) or abs(speed_rpm) > 5.0:
+            raise ValueError("TML manual speed must be between -5 and +5 output rpm")
+        self.tml_target_speed_rpm = float(speed_rpm)
+        if self.tml_enabled:
+            if self.demo:
+                self.emit("tml_telemetry", {
+                    "speed_rpm": self.tml_target_speed_rpm,
+                    "motor_current_a": 0.0,
+                    "current_command_a": 0.0,
+                    "motor_voltage_v": 0.0,
+                })
+            elif self.tml_client is not None:
+                self.tml_client.publish_target(self.tml_target_speed_rpm)
+
+    async def set_tml_enabled(self, enabled):
+        enabled = bool(enabled)
+        try:
+            if enabled == self.tml_enabled:
+                return
+            if enabled:
+                if abs(self.tml_target_speed_rpm) < 0.05:
+                    raise ValueError("Set a non-zero TML manual speed before enabling the drive")
+                if self.demo:
+                    message = "DEMO · TML speed control simulated"
+                elif self.tml_client is None:
+                    raise RuntimeError("TML ROS client is unavailable; start ROS with the sourced environment")
+                else:
+                    message = await self.tml_client.set_enabled(True, self.tml_target_speed_rpm)
+            elif self.demo:
+                message = "DEMO · TML speed control stopped"
+            elif self.tml_client is None:
+                message = "TML ROS client unavailable; no control command sent"
+            else:
+                message = await self.tml_client.set_enabled(False)
+            self.tml_enabled = enabled
+            if not enabled:
+                self.tml_target_speed_rpm = 0.0
+                self.emit("tml_telemetry", {
+                    "speed_rpm": None,
+                    "motor_current_a": None,
+                    "current_command_a": None,
+                    "motor_voltage_v": None,
+                })
+            self.emit("tml_control", {"enabled": self.tml_enabled, "message": message})
+        except Exception as exc:
+            self.emit("tml_control", {"enabled": self.tml_enabled, "error": str(exc)})
+            raise
+
     def set_pine_target(self, key, target):
         if key not in self.pine_targets or not math.isfinite(target):
             raise ValueError("Invalid PINE target")
@@ -600,6 +664,20 @@ class Station:
     async def tick(self):
         while True:
             try:
+                if time.monotonic() >= self._tml_link_poll_at:
+                    self._tml_link_poll_at = time.monotonic() + 1.0
+                    available = self.demo or (
+                        self.tml_client is not None and self.tml_client.available
+                    )
+                    self.tml_available = available
+                    self.emit("tml_link", available)
+                    if self.demo and self.tml_enabled:
+                        self.emit("tml_telemetry", {
+                            "speed_rpm": self.tml_target_speed_rpm,
+                            "motor_current_a": 0.0,
+                            "current_command_a": 0.0,
+                            "motor_voltage_v": 0.0,
+                        })
                 if not self.scan and not self.homing and not self.loop_demo_running:
                     epoch = self.motion_epoch
                     for key in tuple(self.connected):
@@ -664,6 +742,11 @@ class Station:
             await asyncio.sleep(.1)
 
     async def stop(self):
+        if self.tml_enabled:
+            try:
+                await self.set_tml_enabled(False)
+            except Exception as exc:
+                self.status(f"TML disable failed: {exc}")
         self.motion_epoch += 1
         was_starting_loop = self.loop_demo_starting
         self.loop_demo_starting = False
@@ -1238,4 +1321,10 @@ class Station:
             await self.pine.disconnect()
         if self.zaber:
             await self.serial(self.zaber.connection.close)
+        if self.tml_client:
+            try:
+                self.tml_client.close()
+            except Exception as exc:
+                self.status(f"TML ROS client shutdown failed: {exc}")
+            self.tml_client = None
         self.pool.shutdown(wait=False, cancel_futures=True)

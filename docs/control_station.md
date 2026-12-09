@@ -6,6 +6,8 @@ Use Python 3.11 or newer (the capture protocol uses `asyncio.timeout`):
 
 ```bash
 cd ~/deploya/gridsim
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
 source .venv/bin/activate
 python -m pip install -e '.[station]'
 python scripts/control_station.py
@@ -88,6 +90,34 @@ reference** at a known physical origin; **Return to reference** sends that
 position as the next target. References are valid only for the current
 connection and cleared on reconnect. They cannot recover an origin after
 power loss or missed steps.
+
+## Technosoft DC motor
+
+Start the ROS TML controller in a separate terminal before opening the station.
+It owns the USB/serial connection to the drive; the station talks to it through
+ROS 2 services and topics:
+
+```bash
+cd ~/deploya/gridsim
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+ros2 launch gridsim_ros tml_controller.launch.py axis_id:=127 \
+  drive_supply_voltage_v:=25.537
+```
+
+If the drive only has the latched serial/CAN communication bits `MER=0x0011`,
+the supervised diagnostic launch can add
+`allow_comm_error_test:=true`; do not use that option for normal operation or
+when other errors are present. The default motor current cap is **0.1 A**.
+
+The **Manual control** tab shows a Technosoft panel. Enter a signed gearbox
+output speed target from **−5 to +5 rpm**, then press **Enable drive**. Adjusting
+the field while enabled updates the PID target. **Disable drive** or **STOP
+ALL / Esc** stops the PID and disables the power stage. The panel reports the
+estimated speed, measured motor current, and commanded current. A non-zero
+target is required to start because back-EMF cannot estimate speed at standstill.
+The panel stays unavailable until the ROS TML node's `speed_control` service is
+reachable. Demo mode simulates this panel and never connects to TML hardware.
 
 ## Loop demo
 

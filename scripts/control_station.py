@@ -296,6 +296,8 @@ class Window(QMainWindow):
         self.connected = set()
         self.busy = False
         self.phone = False
+        self.tml_available = bool(args.demo)
+        self.tml_enabled = False
         self.station_ready = False
         self.zaber_homing = False
         self.zaber_homed = False
@@ -454,6 +456,29 @@ class Window(QMainWindow):
         note = QLabel("PINE · RELATIVE POSITION · VISUAL REF")
         note.setWordWrap(True)
         controls_layout.addWidget(note)
+        self.tml_box = QGroupBox("TECHNOSOFT · AXIS 127 · BACK-EMF SPEED")
+        tml_row = QHBoxLayout(self.tml_box)
+        self.tml_enable_button = QPushButton("Enable drive")
+        self.tml_enable_button.setCheckable(True)
+        self.tml_enable_button.toggled.connect(self.toggle_tml)
+        tml_row.addWidget(self.tml_enable_button)
+        self.tml_speed_field = QDoubleSpinBox()
+        self.tml_speed_field.setRange(-5.0, 5.0)
+        self.tml_speed_field.setDecimals(1)
+        self.tml_speed_field.setSingleStep(.1)
+        self.tml_speed_field.setSuffix(" output rpm")
+        self.tml_speed_field.setToolTip("Manual gearbox output speed target; max ±5 rpm")
+        self.tml_speed_field.valueChanged.connect(
+            lambda value: self.bridge.submit("set_tml_target_speed", value)
+        )
+        tml_row.addWidget(self.tml_speed_field)
+        self.tml_state_label = QLabel("TML ROS node not connected")
+        if self.demo_mode:
+            self.tml_state_label.setText("DEMO · simulated TML, no hardware")
+        tml_row.addWidget(self.tml_state_label, 1)
+        self.tml_telemetry_label = QLabel("Speed — rpm · Current — A")
+        tml_row.addWidget(self.tml_telemetry_label)
+        controls_layout.addWidget(self.tml_box)
         requirements = QGroupBox("Required devices")
         requirements_row = QHBoxLayout(requirements)
         self.require_pine = QCheckBox("PINE II")
@@ -931,6 +956,17 @@ class Window(QMainWindow):
         self.release_jogs()
         self.bridge.submit("stop")
 
+    def toggle_tml(self, enabled):
+        if enabled and abs(self.tml_speed_field.value()) < .05:
+            self.tml_enable_button.blockSignals(True)
+            self.tml_enable_button.setChecked(False)
+            self.tml_enable_button.blockSignals(False)
+            self.tml_state_label.setText("Set a non-zero speed target first")
+            return
+        self.tml_enable_button.setEnabled(False)
+        self.tml_state_label.setText("Enabling TML…" if enabled else "Disabling TML…")
+        self.bridge.submit("set_tml_enabled", enabled)
+
     def toggle_loop_demo(self):
         if self.loop_demo_active or self.loop_demo_starting:
             self.stop()
@@ -1089,6 +1125,10 @@ class Window(QMainWindow):
                                          (loop_ready and not self.busy and not self.detection_running))
         self.loop_demo_button.setText("STOP LOOP DEMO" if self.loop_demo_active else
             "STARTING LOOP…" if self.loop_demo_starting else "LOOP DEMO · 300–900 mm")
+        self.tml_speed_field.setEnabled(self.tml_available and not self.busy)
+        self.tml_enable_button.setEnabled(
+            (self.tml_available and not self.busy) or self.tml_enabled
+        )
         self._set_status_badge(self.pine_status, "PINE II", {"pine1", "pine2"}.issubset(self.connected))
         zaber_state = ("HOMING" if self.zaber_homing else "CONNECTED" if self.zaber_homed
                        else "HOME REQUIRED" if "zaber" in self.connected else "DISCONNECTED")
@@ -1152,6 +1192,39 @@ class Window(QMainWindow):
         if kind == "status":
             self.log.appendPlainText(value)
             self.log.show()
+        elif kind == "tml_link":
+            self.tml_available = bool(value)
+            self.tml_state_label.setText(
+                "DEMO · simulated TML, no hardware" if self.demo_mode else
+                "TML ROS node ready · motor disabled" if self.tml_available else
+                "TML ROS node not connected"
+            )
+            self.refresh()
+        elif kind == "tml_control":
+            self.tml_enabled = bool(value.get("enabled"))
+            self.tml_enable_button.blockSignals(True)
+            self.tml_enable_button.setChecked(self.tml_enabled)
+            self.tml_enable_button.setText("Disable drive" if self.tml_enabled else "Enable drive")
+            self.tml_enable_button.blockSignals(False)
+            if value.get("error"):
+                self.tml_state_label.setText(f"TML error · {value['error']}")
+            else:
+                self.tml_state_label.setText(value.get("message", "TML ready"))
+            if not self.tml_enabled:
+                self.tml_speed_field.blockSignals(True)
+                self.tml_speed_field.setValue(0.0)
+                self.tml_speed_field.blockSignals(False)
+            self.refresh()
+        elif kind == "tml_telemetry":
+            speed = value.get("speed_rpm")
+            current = value.get("motor_current_a")
+            command = value.get("current_command_a")
+            speed_text = "—" if speed is None else f"{speed:+.2f}"
+            current_text = "—" if current is None else f"{current:.3f}"
+            command_text = "—" if command is None else f"{command:.3f}"
+            self.tml_telemetry_label.setText(
+                f"Speed {speed_text} rpm · I {current_text} A · cmd {command_text} A"
+            )
         elif kind == "capture_missing":
             missing_log = f"PHOTO MISSING · {value['capture_id']} · {value['reason']}"
             self.frame_log.appendPlainText(missing_log)
