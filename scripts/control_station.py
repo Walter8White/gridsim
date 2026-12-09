@@ -73,12 +73,17 @@ class TmlSwitch(QCheckBox):
         self.setMinimumWidth(205)
         self.setFixedHeight(36)
 
+    def hitButton(self, position):
+        # QCheckBox's default hit area only covers its native (invisible) indicator
+        # and text; the switch is painted manually across the whole widget.
+        return self.rect().contains(position)
+
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         enabled = self.isEnabled()
         checked = self.isChecked()
-        text_color = QColor("#aeb8c5" if enabled else "#68717d")
+        text_color = QColor("#202833" if enabled else "#89919b")
         track_color = QColor("#26a69a" if checked else "#46515f")
         if not enabled:
             track_color = QColor("#343b45")
