@@ -14,6 +14,7 @@ from std_srvs.srv import SetBool, Trigger
 
 
 CHANNEL_SOCKET_CAN = 11
+CHANNEL_RS232 = 0
 PROTOCOL_TMLCAN = 0x00
 UPDATE_IMMEDIATE = 1
 FROM_REFERENCE = 1
@@ -72,9 +73,12 @@ class TMLControllerNode(Node):
         self.declare_parameter("library_path", "libTML_Lib.so")
         self.declare_parameter("setup_file", str(package_config / "without_sensor.t.zip"))
         self.declare_parameter("software_file", str(package_config / "without_sensor.sw"))
+        self.declare_parameter("transport", "serial")
+        self.declare_parameter("communication_device", "/dev/ttyUSB0")
+        self.declare_parameter("serial_baudrate", 115200)
         self.declare_parameter("can_interface", "can0")
         self.declare_parameter("can_bitrate", 500000)
-        self.declare_parameter("host_id", 1)
+        self.declare_parameter("host_id", 0)
         self.declare_parameter("axis_id", 0)
         self.declare_parameter("speed_iu_per_second", 0.0)
         self.declare_parameter("acceleration_iu_per_second_squared", 0.0)
@@ -94,17 +98,29 @@ class TMLControllerNode(Node):
         self._acceleration = float(self.get_parameter("acceleration_iu_per_second_squared").value)
 
         self._tml = TMLLibrary(str(self.get_parameter("library_path").value))
-        interface = str(self.get_parameter("can_interface").value)
-        bitrate = int(self.get_parameter("can_bitrate").value)
+        transport = str(self.get_parameter("transport").value).lower()
+        device = str(self.get_parameter("communication_device").value)
+        bitrate = int(self.get_parameter("serial_baudrate").value)
         host_id = int(self.get_parameter("host_id").value)
+        if host_id == 0:
+            # With a direct USB/serial link the attached drive is also the host.
+            host_id = self._axis_id
         if not 1 <= host_id <= 255:
             raise RuntimeError("host_id must be between 1 and 255.")
+        if transport == "serial":
+            channel_type = CHANNEL_RS232
+        elif transport == "socketcan":
+            channel_type = CHANNEL_SOCKET_CAN
+            device = str(self.get_parameter("can_interface").value)
+            bitrate = int(self.get_parameter("can_bitrate").value)
+        else:
+            raise RuntimeError("transport must be 'serial' or 'socketcan'.")
 
         channel = self._tml._lib.TS_OpenChannel(
-            interface.encode(), CHANNEL_SOCKET_CAN | PROTOCOL_TMLCAN, host_id, bitrate
+            device.encode(), channel_type | PROTOCOL_TMLCAN, host_id, bitrate
         )
         if channel < 0:
-            raise RuntimeError(f"TS_OpenChannel failed: {self._tml.error_text()}")
+            raise RuntimeError(f"TS_OpenChannel failed for {transport} device {device}: {self._tml.error_text()}")
         self._channel = channel
 
         try:
@@ -124,7 +140,7 @@ class TMLControllerNode(Node):
         self.create_service(Trigger, "~/stop", self._stop)
         self.create_service(Trigger, "~/download_software", self._download_software)
         self.get_logger().info(
-            f"TML_LIB connected on {interface}; axis {self._axis_id}. "
+            f"TML_LIB connected via {transport} device {device}; host {host_id}, axis {self._axis_id}. "
             "Motor power is off; use the ~/power service to enable it."
         )
 

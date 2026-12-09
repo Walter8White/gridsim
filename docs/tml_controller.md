@@ -2,15 +2,24 @@
 
 `gridsim_ros` includes a ROS 2 bridge to Technosoft `TML_LIB` for the Micro 4804 MZ-CAN configuration supplied as `without_sensor.t.zip` and `without_sensor.sw`.
 
-The node uses the library's SocketCAN channel (`can0`, 500 kbit/s by default). Install the vendor Linux TML_LIB package and configure the CAN interface before launching:
+The ESM2 screenshots show a USB connection on Windows `COM4`, CAN forwarding enabled, TMLCAN (CAN 2.0B, 29-bit ID), and target Axis ID 127. The `Work offline` checkbox is selected in the screenshots; uncheck it in ESM2 and use **Check communication** to verify the live connection.
+
+The bridge defaults to the equivalent Linux USB serial channel. Linux may name the adapter `/dev/ttyUSB0` or `/dev/ttyACM0`; find its stable path with:
 
 ```bash
-sudo ip link set can0 up type can bitrate 500000
-source install/setup.bash
-ros2 launch gridsim_ros tml_controller.launch.py axis_id:=<drive-axis-id>
+ls -l /dev/serial/by-id/
 ```
 
-`axis_id` must match the ID programmed in the drive. It is not present in the supplied setup archive, so the node will not start until it is provided. The host ID defaults to 1 and can be overridden with the ROS parameter `host_id` if that address is already in use. The library path defaults to `libTML_Lib.so`; override `library_path` if the vendor package installed it elsewhere.
+Install the vendor Linux TML_LIB package and make sure the user can access the serial device. Then launch with the detected device path:
+
+```bash
+source install/setup.bash
+ros2 launch gridsim_ros tml_controller.launch.py axis_id:=127 communication_device:=/dev/ttyUSB0
+```
+
+`axis_id` is 127 per the ESM2 screenshot. `host_id` defaults to the target axis ID for a direct USB/serial connection. If the USB-connected device is a separate CAN gateway, set `host_id` to that gateway's Axis ID instead. The serial baud rate defaults to 115200 and must match the drive's serial communication setting; override it with `serial_baudrate:=...` if needed. The screenshot's expanded settings are timeouts, not the serial baud rate or CAN bus bitrate. It does not show either rate. TML_LIB uses TMLCAN by default, matching the selected 29-bit TMLCAN protocol. The library path defaults to `libTML_Lib.so`; override `library_path` if the vendor package installed it elsewhere.
+
+For a direct SocketCAN interface instead of the USB serial link, launch with `transport:=socketcan can_interface:=can0 can_bitrate:=500000`. Set `can_bitrate` to the rate configured in the drive; that rate is not visible in the provided ESM2 screenshots.
 
 Motion commands use **TML internal units**, not millimeters or meters. Send an absolute target as an `std_msgs/msg/Int32` on `/tml_controller_node/move_absolute_iu`. The configured speed and acceleration default to zero, which asks the drive to reuse its previously configured values; set `speed_iu_per_second` and `acceleration_iu_per_second_squared` ROS parameters when those should be specified by the host.
 

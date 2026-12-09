@@ -1,7 +1,7 @@
 """Start the Technosoft TML_LIB bridge on SocketCAN.
 
 Pass axis_id (configured in the drive) when launching:
-  ros2 launch gridsim_ros tml_controller.launch.py axis_id:=<id>
+  ros2 launch gridsim_ros tml_controller.launch.py axis_id:=127
 """
 
 from launch import LaunchDescription
@@ -13,7 +13,11 @@ from launch_ros.actions import Node
 def generate_launch_description() -> LaunchDescription:
     return LaunchDescription(
         [
-            DeclareLaunchArgument("axis_id", description="Axis ID configured in the Technosoft drive"),
+            DeclareLaunchArgument("axis_id", default_value="127"),
+            DeclareLaunchArgument("transport", default_value="serial"),
+            DeclareLaunchArgument("communication_device", default_value="/dev/ttyUSB0"),
+            DeclareLaunchArgument("serial_baudrate", default_value="115200"),
+            DeclareLaunchArgument("host_id", default_value="0"),
             DeclareLaunchArgument("can_interface", default_value="can0"),
             DeclareLaunchArgument("can_bitrate", default_value="500000"),
             Node(
@@ -24,6 +28,10 @@ def generate_launch_description() -> LaunchDescription:
                 parameters=[
                     {
                         "axis_id": LaunchConfiguration("axis_id"),
+                        "transport": LaunchConfiguration("transport"),
+                        "communication_device": LaunchConfiguration("communication_device"),
+                        "serial_baudrate": LaunchConfiguration("serial_baudrate"),
+                        "host_id": LaunchConfiguration("host_id"),
                         "can_interface": LaunchConfiguration("can_interface"),
                         "can_bitrate": LaunchConfiguration("can_bitrate"),
                     }
