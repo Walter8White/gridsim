@@ -14,10 +14,20 @@ fi
 
 if command -v nvidia-smi >/dev/null 2>&1; then
   GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1)"
-  if [[ -n "${GPU_NAME}" ]]; then
+  if [[ -n "${GPU_NAME}" && "${GPU_NAME}" != *"Failed to initialize NVML"* ]]; then
     printf 'NVIDIA GPU: available (%s)\n' "${GPU_NAME}"
   else
     printf 'NVIDIA GPU: nvidia-smi found, but the driver/GPU is unavailable\n'
+    if [[ -r /proc/driver/nvidia/version ]]; then
+      LOADED_NVIDIA_VERSION="$(awk '/NVRM version/ { for (i = 1; i <= NF; i++) if ($i == "Release") { print $(i - 1); exit } }' /proc/driver/nvidia/version)"
+      INSTALLED_NVIDIA_VERSION="$(modinfo -F version nvidia 2>/dev/null | head -n 1)"
+      if [[ -n "${LOADED_NVIDIA_VERSION}" && -n "${INSTALLED_NVIDIA_VERSION}" ]]; then
+        printf 'NVIDIA driver: loaded module %s; installed module %s\n' "${LOADED_NVIDIA_VERSION}" "${INSTALLED_NVIDIA_VERSION}"
+        if [[ "${LOADED_NVIDIA_VERSION}" != "${INSTALLED_NVIDIA_VERSION}" ]]; then
+          printf 'NVIDIA driver: versions differ; reboot to load the installed module\n'
+        fi
+      fi
+    fi
   fi
 else
   printf 'NVIDIA GPU: nvidia-smi not found\n'
@@ -39,38 +49,47 @@ fi
 
 ISAAC_PATH=""
 ISAAC_LAUNCHER=""
+ISAAC_PYTHON=""
 for candidate in \
+  "${ISAAC_SIM_DIR:-}" \
   "${ISAAC_SIM_PATH:-}" \
-  "${HOME}/isaacsim" \
   "${HOME}/.local/share/ov/pkg/isaac-sim"* \
   "/opt/isaacsim"; do
   if [[ -n "${candidate}" && -e "${candidate}" ]]; then
     ISAAC_PATH="${candidate}"
-    for launcher in \
-      "${candidate}/isaac-sim.sh" \
-      "${candidate}/_build/linux-x86_64/release/isaac-sim.sh"; do
-      if [[ -x "${launcher}" ]]; then
-        ISAAC_LAUNCHER="${launcher}"
+    for runtime_dir in \
+      "${candidate}" \
+      "${candidate}/_build/linux-x86_64/release"; do
+      if [[ -x "${runtime_dir}/python.sh" ]]; then
+        ISAAC_PATH="${runtime_dir}"
+        ISAAC_PYTHON="${runtime_dir}/python.sh"
+        if [[ -x "${runtime_dir}/isaac-sim.sh" ]]; then
+          ISAAC_LAUNCHER="${runtime_dir}/isaac-sim.sh"
+        fi
         break
       fi
     done
-    break
+    [[ -n "${ISAAC_PYTHON}" ]] && break
   fi
 done
 
-if command -v isaac-sim.sh >/dev/null 2>&1; then
-  printf 'Isaac Sim: available (%s)\n' "$(command -v isaac-sim.sh)"
-elif command -v isaacsim >/dev/null 2>&1; then
-  printf 'Isaac Sim: available (%s)\n' "$(command -v isaacsim)"
-elif [[ -n "${ISAAC_LAUNCHER}" ]]; then
+if [[ -n "${ISAAC_PYTHON}" ]]; then
   ISAAC_VERSION_FILE="${ISAAC_PATH}/VERSION"
   ISAAC_VERSION="unknown version"
   if [[ -r "${ISAAC_VERSION_FILE}" ]]; then
     ISAAC_VERSION="$(tr -d '\n' < "${ISAAC_VERSION_FILE}")"
   fi
-  printf 'Isaac Sim: available (%s, %s)\n' "${ISAAC_VERSION}" "${ISAAC_LAUNCHER}"
+  printf 'Isaac Sim: runtime available (%s, %s)\n' "${ISAAC_VERSION}" "${ISAAC_PYTHON}"
+elif [[ -d "${HOME}/isaacsim/source" ]]; then
+  printf 'Isaac Sim: source checkout at %s, but no built runtime was found\n' "${HOME}/isaacsim"
+  if [[ -r "${HOME}/.local/share/applications/IsaacSim.desktop" ]]; then
+    DESKTOP_LAUNCHER="$(sed -n 's/^Exec=//p' "${HOME}/.local/share/applications/IsaacSim.desktop" | awk '{print $1}' | head -n 1)"
+    if [[ -n "${DESKTOP_LAUNCHER}" && ! -x "${DESKTOP_LAUNCHER}" ]]; then
+      printf 'Isaac Sim desktop shortcut is stale: %s\n' "${DESKTOP_LAUNCHER}"
+    fi
+  fi
 elif [[ -n "${ISAAC_PATH}" ]]; then
-  printf 'Isaac Sim: possible installation detected at %s\n' "${ISAAC_PATH}"
+  printf 'Isaac Sim files found at %s, but no runnable python.sh was found\n' "${ISAAC_PATH}"
 else
   printf 'Isaac Sim: not detected; install it separately\n'
 fi
