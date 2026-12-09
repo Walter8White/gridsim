@@ -14,7 +14,7 @@ def generate_launch_description() -> LaunchDescription:
     return LaunchDescription(
         [
             DeclareLaunchArgument("axis_id", default_value="127"),
-            DeclareLaunchArgument("transport", default_value="serial"),
+            DeclareLaunchArgument("transport", default_value="usb_vcp"),
             DeclareLaunchArgument("communication_device", default_value="/dev/ttyUSB0"),
             DeclareLaunchArgument("serial_baudrate", default_value="115200"),
             DeclareLaunchArgument("host_id", default_value="0"),
