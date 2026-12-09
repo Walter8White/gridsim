@@ -93,12 +93,12 @@ power loss or missed steps.
 
 ## Technosoft DC motor
 
-The **Manual control** panel owns the TML launch lifecycle. Enter a signed,
-non-zero gearbox output speed target from **−5 to +5 rpm**, then press
-**Enable TML + drive**. The station launches the ROS controller in the
+The **Manual control** panel owns the TML launch lifecycle. Set a signed,
+non-zero gearbox output speed with the slider from **−5 to +5 rpm** in
+**0.1 rpm** steps, then turn on the **TML + DRIVE** switch. The station launches the ROS controller in the
 background, connects to it through ROS 2, and enables the speed loop. Its ROS
-output and warnings appear in the TML log panel. **Disable drive + stop TML**
-stops the speed loop, disables the power stage, and shuts down a controller
+output and warnings appear in the TML log panel. Turning the switch off stops
+the speed loop, disables the power stage, and shuts down a controller
 process started by the station.
 
 If you already started the TML node in another terminal, the station connects

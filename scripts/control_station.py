@@ -64,6 +64,38 @@ class Bridge(QObject):
         return asyncio.run_coroutine_threadsafe(invoke(), self.loop)
 
 
+class TmlSwitch(QCheckBox):
+    """Checkable control with a drawn sliding switch for the TML drive."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumWidth(205)
+        self.setFixedHeight(36)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        enabled = self.isEnabled()
+        checked = self.isChecked()
+        text_color = QColor("#aeb8c5" if enabled else "#68717d")
+        track_color = QColor("#26a69a" if checked else "#46515f")
+        if not enabled:
+            track_color = QColor("#343b45")
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(track_color)
+        track = self.rect().adjusted(self.width() - 55, 6, -3, -6)
+        painter.drawRoundedRect(track, track.height() / 2, track.height() / 2)
+        thumb_diameter = track.height() - 6
+        thumb_x = track.left() + 3 if not checked else track.right() - thumb_diameter - 3
+        painter.setBrush(QColor("#ffffff" if enabled else "#89919b"))
+        painter.drawEllipse(thumb_x, track.top() + 3, thumb_diameter, thumb_diameter)
+        painter.setPen(text_color)
+        painter.drawText(self.rect().adjusted(2, 0, -62, 0),
+                         Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                         "TML + DRIVE")
+
+
 class InpaintWorker(QObject):
     frame = Signal(object)
     log = Signal(str)
@@ -460,20 +492,22 @@ class Window(QMainWindow):
         tml_layout = QVBoxLayout(self.tml_box)
         tml_row = QHBoxLayout()
         tml_layout.addLayout(tml_row)
-        self.tml_enable_button = QPushButton("Enable TML + drive")
-        self.tml_enable_button.setCheckable(True)
+        self.tml_enable_button = TmlSwitch()
         self.tml_enable_button.toggled.connect(self.toggle_tml)
         tml_row.addWidget(self.tml_enable_button)
-        self.tml_speed_field = QDoubleSpinBox()
-        self.tml_speed_field.setRange(-5.0, 5.0)
-        self.tml_speed_field.setDecimals(1)
-        self.tml_speed_field.setSingleStep(.1)
-        self.tml_speed_field.setSuffix(" output rpm")
-        self.tml_speed_field.setToolTip("Manual gearbox output speed target; max ±5 rpm")
-        self.tml_speed_field.valueChanged.connect(
-            lambda value: self.bridge.submit("set_tml_target_speed", value)
-        )
-        tml_row.addWidget(self.tml_speed_field)
+        self.tml_speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self.tml_speed_slider.setRange(-50, 50)
+        self.tml_speed_slider.setSingleStep(1)
+        self.tml_speed_slider.setPageStep(5)
+        self.tml_speed_slider.setTickInterval(10)
+        self.tml_speed_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.tml_speed_slider.setToolTip("Manual gearbox output speed target; max ±5 rpm")
+        self.tml_speed_slider.setMinimumWidth(180)
+        self.tml_speed_slider.valueChanged.connect(self.update_tml_speed_slider)
+        tml_row.addWidget(self.tml_speed_slider)
+        self.tml_speed_label = QLabel("0.0 rpm")
+        self.tml_speed_label.setMinimumWidth(70)
+        tml_row.addWidget(self.tml_speed_label)
         self.tml_state_label = QLabel("TML ROS node not connected")
         if self.demo_mode:
             self.tml_state_label.setText("DEMO · simulated TML, no hardware")
@@ -965,7 +999,7 @@ class Window(QMainWindow):
         self.bridge.submit("stop")
 
     def toggle_tml(self, enabled):
-        if enabled and abs(self.tml_speed_field.value()) < .05:
+        if enabled and self.tml_speed_slider.value() == 0:
             self.tml_enable_button.blockSignals(True)
             self.tml_enable_button.setChecked(False)
             self.tml_enable_button.blockSignals(False)
@@ -977,6 +1011,11 @@ class Window(QMainWindow):
             else "Disabling drive and stopping TML node…"
         )
         self.bridge.submit("set_tml_enabled", enabled)
+
+    def update_tml_speed_slider(self, value):
+        speed_rpm = value / 10.0
+        self.tml_speed_label.setText(f"{speed_rpm:+.1f} rpm")
+        self.bridge.submit("set_tml_target_speed", speed_rpm)
 
     def toggle_loop_demo(self):
         if self.loop_demo_active or self.loop_demo_starting:
@@ -1136,7 +1175,7 @@ class Window(QMainWindow):
                                          (loop_ready and not self.busy and not self.detection_running))
         self.loop_demo_button.setText("STOP LOOP DEMO" if self.loop_demo_active else
             "STARTING LOOP…" if self.loop_demo_starting else "LOOP DEMO · 300–900 mm")
-        self.tml_speed_field.setEnabled(self.tml_available and not self.busy)
+        self.tml_speed_slider.setEnabled(not self.busy)
         self.tml_enable_button.setEnabled(
             not self.busy or self.tml_enabled
         )
@@ -1215,18 +1254,16 @@ class Window(QMainWindow):
             self.tml_enabled = bool(value.get("enabled"))
             self.tml_enable_button.blockSignals(True)
             self.tml_enable_button.setChecked(self.tml_enabled)
-            self.tml_enable_button.setText(
-                "Disable drive + stop TML" if self.tml_enabled else "Enable TML + drive"
-            )
             self.tml_enable_button.blockSignals(False)
             if value.get("error"):
                 self.tml_state_label.setText(f"TML error · {value['error']}")
             else:
                 self.tml_state_label.setText(value.get("message", "TML ready"))
             if not self.tml_enabled:
-                self.tml_speed_field.blockSignals(True)
-                self.tml_speed_field.setValue(0.0)
-                self.tml_speed_field.blockSignals(False)
+                self.tml_speed_slider.blockSignals(True)
+                self.tml_speed_slider.setValue(0)
+                self.tml_speed_slider.blockSignals(False)
+                self.tml_speed_label.setText("0.0 rpm")
             self.refresh()
         elif kind == "tml_process":
             self.tml_state_label.setText(value.get("message", "TML process state changed"))
