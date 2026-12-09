@@ -216,6 +216,7 @@ class TMLControllerNode(Node):
 
         self._powered = False
         self._speed_control_active = False
+        self._consecutive_telemetry_failures = 0
         self._target_speed_rpm = 0.0
         self._current_iu_per_a = self._tml.current_iu_per_amp()
         if not math.isfinite(self._current_iu_per_a) or self._current_iu_per_a <= 0:
@@ -373,10 +374,31 @@ class TMLControllerNode(Node):
     def _control_tick(self) -> None:
         now = time.monotonic()
         dt_s = max(1e-4, now - self._last_control_time)
-        self._last_control_time = now
         try:
             voltage_raw = self._read_int_variable_with_retry("Voltage_Reference")
             current_raw = self._read_int_variable_with_retry("Motor_Current")
+        except RuntimeError as exc:
+            self._consecutive_telemetry_failures += 1
+            if not self._speed_control_active:
+                self._last_control_time = now
+            if self._speed_control_active and self._consecutive_telemetry_failures >= 5:
+                self.get_logger().error(
+                    "TML telemetry failed five consecutive samples; disabling motor power: " + str(exc)
+                )
+                try:
+                    self._disable_speed_control()
+                except RuntimeError as stop_exc:
+                    self.get_logger().error(f"Failed to disable motor after telemetry loss: {stop_exc}")
+            elif now >= self._next_telemetry_warning:
+                self._next_telemetry_warning = now + 5.0
+                self.get_logger().warning(
+                    f"TML telemetry sample missed ({self._consecutive_telemetry_failures} consecutive): {exc}"
+                )
+            return
+
+        self._consecutive_telemetry_failures = 0
+        self._last_control_time = now
+        try:
             current_a = current_raw / self._current_iu_per_a
             self._publish_float(self._voltage_raw_pub, voltage_raw)
             self._publish_float(self._current_pub, current_a)
@@ -404,7 +426,7 @@ class TMLControllerNode(Node):
                     self.get_logger().error(f"Failed to disable motor after control fault: {stop_exc}")
             else:
                 if now >= self._next_telemetry_warning:
-                    self._next_telemetry_warning = now + 2.0
+                    self._next_telemetry_warning = now + 5.0
                     self.get_logger().warning(f"Could not read TML motor telemetry: {exc}")
 
     def _read_int_variable_with_retry(self, name: str) -> int:

@@ -41,7 +41,7 @@ After a successful download, reset or power-cycle the drive to activate its setu
 
 ## Back-EMF speed control for the brushed DC motor
 
-The node also implements a host-side speed PID. It estimates motor speed from the drive's `Voltage_Reference` and `Motor_Current` variables using the motor model:
+The node also implements a host-side speed PID at 20 Hz. It estimates motor speed from the drive's `Voltage_Reference` and `Motor_Current` variables using the motor model:
 
 ```text
 V_motor ≈ V_bus × Voltage_Reference_IU / 32767
@@ -65,3 +65,5 @@ If the drive reports a latched fault, `/tml_controller_node/reset_fault` (`std_s
 For a supervised low-current diagnostic only, `allow_comm_error_test:=true` allows the test when the *only* remaining MER bits are the latched serial/CAN communication bits. Fault status and all other error bits still block startup. Leave this option disabled for normal use.
 
 Telemetry topics include `/tml_controller_node/estimated_speed_rpm`, `/tml_controller_node/estimated_motor_speed_rpm`, `/tml_controller_node/estimated_back_emf_v`, `/tml_controller_node/motor_voltage_v`, `/tml_controller_node/motor_current_a`, `/tml_controller_node/current_command_a`, and `/tml_controller_node/voltage_reference_raw`. Back-EMF speed is not observable at standstill, so the service rejects a zero target when starting. The PID is current-bounded and slew-limited for a low-current ramp.
+
+Transient `Resource temporarily unavailable` errors while reading TML telemetry are retried. A missed sample is skipped; five consecutive missed samples while enabled disable the current reference and motor power.
