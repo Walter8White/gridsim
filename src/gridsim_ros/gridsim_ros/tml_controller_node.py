@@ -16,7 +16,6 @@ from std_srvs.srv import SetBool, Trigger
 
 CHANNEL_SOCKET_CAN = 11
 CHANNEL_RS232 = 0
-CHANNEL_RS232_USB_VCP = 30
 PROTOCOL_TMLCAN = 0x00
 UPDATE_IMMEDIATE = 1
 FROM_REFERENCE = 1
@@ -78,8 +77,8 @@ class TMLControllerNode(Node):
         self.declare_parameter("library_path", "libTML_lib.so")
         self.declare_parameter("setup_file", str(package_config / "without_sensor.t.zip"))
         self.declare_parameter("software_file", str(package_config / "without_sensor.sw"))
-        self.declare_parameter("transport", "usb_vcp")
-        self.declare_parameter("communication_device", "/dev/ttyUSB0")
+        self.declare_parameter("transport", "serial")
+        self.declare_parameter("communication_device", "/dev/serial/by-id/usb-Infineon_IFX_CDC-if00")
         self.declare_parameter("serial_baudrate", 115200)
         self.declare_parameter("can_interface", "can0")
         self.declare_parameter("can_bitrate", 500000)
@@ -112,16 +111,14 @@ class TMLControllerNode(Node):
             host_id = self._axis_id
         if not 1 <= host_id <= 255:
             raise RuntimeError("host_id must be between 1 and 255.")
-        if transport == "usb_vcp":
-            channel_type = CHANNEL_RS232_USB_VCP
-        elif transport == "serial":
+        if transport == "serial":
             channel_type = CHANNEL_RS232
         elif transport == "socketcan":
             channel_type = CHANNEL_SOCKET_CAN
             device = str(self.get_parameter("can_interface").value)
             bitrate = int(self.get_parameter("can_bitrate").value)
         else:
-            raise RuntimeError("transport must be 'usb_vcp', 'serial' or 'socketcan'.")
+            raise RuntimeError("transport must be 'serial' or 'socketcan'.")
 
         channel = self._tml._lib.TS_OpenChannel(
             device.encode(), channel_type | PROTOCOL_TMLCAN, host_id, bitrate
@@ -148,7 +145,7 @@ class TMLControllerNode(Node):
         self.create_service(Trigger, "~/download_software", self._download_software)
         self.get_logger().info(
             f"TML_LIB connected via {transport} device {device}; host {host_id}, axis {self._axis_id}. "
-            "Motor power is off; use the ~/power service to enable it."
+            "This node has not enabled motor power; use the ~/power service to enable it."
         )
 
     def _move_absolute(self, message: Int32) -> None:
