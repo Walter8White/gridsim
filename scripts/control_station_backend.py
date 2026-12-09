@@ -5,6 +5,9 @@ import asyncio
 import base64
 import json
 import math
+import os
+import shutil
+import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -111,6 +114,11 @@ class Station:
         self.tml_enabled = False
         self.tml_target_speed_rpm = 0.0
         self._tml_link_poll_at = 0.0
+        self.tml_process = None
+        self.tml_process_managed = False
+        self.tml_process_external = False
+        self.tml_output_task = None
+        self.tml_wait_task = None
 
     def status(self, message):
         self.emit("status", message)
@@ -499,6 +507,125 @@ class Station:
             elif self.tml_client is not None:
                 self.tml_client.publish_target(self.tml_target_speed_rpm)
 
+    async def start_tml_node(self):
+        if self.demo:
+            raise RuntimeError("The TML hardware node is disabled in demo mode")
+        if self.tml_process is not None:
+            if self.tml_process.returncode is None:
+                return "TML node is already running from the Control Station"
+            self.tml_process = None
+        if self.tml_client is None:
+            raise RuntimeError("ROS 2 is unavailable; start the station from a sourced ROS environment")
+        if self.tml_client.available:
+            self.tml_process_external = True
+            message = "Connected to an existing TML ROS node; its external process will not be stopped here"
+            self.emit("tml_process", {"running": True, "managed": False, "message": message})
+            return message
+
+        ros2 = shutil.which("ros2")
+        if not ros2:
+            raise RuntimeError("Could not find ros2; source /opt/ros/jazzy/setup.bash and install/setup.bash")
+        command = [
+            ros2,
+            "launch",
+            "gridsim_ros",
+            "tml_controller.launch.py",
+            "axis_id:=127",
+            "communication_device:=/dev/serial/by-id/usb-Infineon_IFX_CDC-if00",
+            "drive_supply_voltage_v:=25.537",
+            "allow_comm_error_test:=true",
+        ]
+        self.emit("tml_log", "$ " + " ".join(command))
+        workspace = Path(__file__).resolve().parents[1]
+        self.tml_process = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=workspace,
+            env=os.environ.copy(),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        process = self.tml_process
+        self.tml_process_managed = True
+        self.tml_process_external = False
+        self.tml_output_task = asyncio.create_task(self._read_tml_output(process))
+        self.tml_wait_task = asyncio.create_task(self._watch_tml_process(process))
+        deadline = time.monotonic() + 20.0
+        try:
+            while time.monotonic() < deadline:
+                if process.returncode is not None:
+                    raise RuntimeError(f"TML launch exited with code {process.returncode}; see the TML log")
+                if self.tml_client.available:
+                    message = "TML node started by the Control Station"
+                    self.emit("tml_process", {"running": True, "managed": True, "message": message})
+                    return message
+                await asyncio.sleep(.1)
+            raise TimeoutError("TML ROS service did not become available within 20 seconds")
+        except Exception:
+            await self.stop_tml_node()
+            raise
+
+    async def _read_tml_output(self, process):
+        if process.stdout is None:
+            return
+        while True:
+            line = await process.stdout.readline()
+            if not line:
+                return
+            text = line.decode(errors="replace").rstrip()
+            if text:
+                self.emit("tml_log", text)
+
+    async def _watch_tml_process(self, process):
+        return_code = await process.wait()
+        if process is not self.tml_process:
+            return
+        self.tml_process = None
+        self.tml_process_managed = False
+        if self.tml_enabled:
+            self.tml_enabled = False
+            self.emit("tml_control", {
+                "enabled": False,
+                "error": f"TML node exited unexpectedly (code {return_code}); power state was forced off",
+            })
+        self.emit("tml_process", {
+            "running": False,
+            "managed": False,
+            "message": f"TML node exited (code {return_code})",
+        })
+
+    async def stop_tml_node(self):
+        process = self.tml_process
+        if process is None:
+            if self.tml_process_external:
+                self.tml_process_external = False
+                message = "Disconnected from the external TML node; its process remains running"
+                self.emit("tml_process", {"running": True, "managed": False, "message": message})
+                return message
+            return "No station-managed TML node is running"
+
+        self.tml_process = None
+        self.tml_process_managed = False
+        if process.returncode is None:
+            try:
+                process.send_signal(signal.SIGINT)
+                await asyncio.wait_for(process.wait(), timeout=6.0)
+            except asyncio.TimeoutError:
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+        if self.tml_output_task is not None:
+            await asyncio.gather(self.tml_output_task, return_exceptions=True)
+            self.tml_output_task = None
+        if self.tml_wait_task is not None and self.tml_wait_task is not asyncio.current_task():
+            await asyncio.gather(self.tml_wait_task, return_exceptions=True)
+            self.tml_wait_task = None
+        message = "Station-managed TML node stopped"
+        self.emit("tml_process", {"running": False, "managed": False, "message": message})
+        return message
+
     async def set_tml_enabled(self, enabled):
         enabled = bool(enabled)
         try:
@@ -512,13 +639,24 @@ class Station:
                 elif self.tml_client is None:
                     raise RuntimeError("TML ROS client is unavailable; start ROS with the sourced environment")
                 else:
+                    if not self.tml_client.available:
+                        await self.start_tml_node()
                     message = await self.tml_client.set_enabled(True, self.tml_target_speed_rpm)
             elif self.demo:
                 message = "DEMO · TML speed control stopped"
             elif self.tml_client is None:
                 message = "TML ROS client unavailable; no control command sent"
             else:
-                message = await self.tml_client.set_enabled(False)
+                if self.tml_client.available:
+                    message = await self.tml_client.set_enabled(False)
+                elif self.tml_process is None and not self.tml_process_external:
+                    message = "TML node is already stopped"
+                else:
+                    message = "TML ROS service unavailable; stopping the TML node"
+                if self.tml_process is not None:
+                    await self.stop_tml_node()
+                elif self.tml_process_external:
+                    message = await self.stop_tml_node()
             self.tml_enabled = enabled
             if not enabled:
                 self.tml_target_speed_rpm = 0.0
@@ -530,6 +668,8 @@ class Station:
                 })
             self.emit("tml_control", {"enabled": self.tml_enabled, "message": message})
         except Exception as exc:
+            if enabled and not self.tml_enabled and self.tml_process is not None:
+                await self.stop_tml_node()
             self.emit("tml_control", {"enabled": self.tml_enabled, "error": str(exc)})
             raise
 
@@ -1322,6 +1462,8 @@ class Station:
         if self.zaber:
             await self.serial(self.zaber.connection.close)
         if self.tml_client:
+            if self.tml_process is not None:
+                await self.stop_tml_node()
             try:
                 self.tml_client.close()
             except Exception as exc:
