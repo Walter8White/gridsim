@@ -44,9 +44,12 @@ session/image/metadata workflow. The simulation scene is a small USD wrapper aro
 imported robot USD, with a visual facade target and an RTX camera attached to
 the `slider_2` carriage.
 
-The first import builds convex-hull collisions and can take a while. Subsequent
-launches reuse the cached robot USD. Joint mappings, camera pose, resolution,
-and drive parameters are in `configs/control_station_simulation.yaml`. `slider_2` is
+The CAD export contains over 200 visual meshes. The first import merges those
+meshes, builds coarse bounding-box colliders, and writes a binary USD cache; that
+first conversion can take a while. The floor keeps its physical collider, while
+the robot uses approximate colliders for faster simulation. Subsequent launches
+reuse the cached robot USD. Joint mappings, camera pose, resolution, and drive
+parameters are in `configs/control_station_simulation.yaml`. `slider_2` is
 the identified carriage joint; `revolute_3` and `revolute_4` are provisional
 PINE mappings because the exported CAD gives its revolute joints generic
 names. Adjust them if those joints do not correspond to the two real drives.

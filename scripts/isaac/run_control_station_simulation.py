@@ -133,7 +133,10 @@ def create_or_open_robot_stage(config):
     try:
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         path = Path(manifest["usd_path"])
-        if (path.is_file() and manifest.get("collision_type") == "Convex Hull"
+        if (path.is_file() and manifest.get("collision_type") == "Bounding Cube"
+                and manifest.get("collision_from_visuals") is True
+                and manifest.get("merge_mesh") is True
+                and manifest.get("usd_format") == "usdc"
                 and manifest.get("urdf_sha256") == urdf_hash):
             cached = path
     except (OSError, KeyError, TypeError, json.JSONDecodeError):
@@ -151,20 +154,32 @@ def create_or_open_robot_stage(config):
         importer_config.usd_path = str(OUTPUT_DIR)
         importer_config.ros_package_paths = [{"name": "a_lst1500x_e", "path": str(ASSET_ROOT / "a_lst1500x_e")}]
         importer_config.merge_fixed_joints = True
+        importer_config.merge_mesh = True
         importer_config.fix_base = True
         importer_config.allow_self_collision = False
         importer_config.collision_from_visuals = True
-        importer_config.collision_type = "Convex Hull"
+        importer_config.collision_type = "Bounding Cube"
         importer_config.joint_target_type = "position"
         importer_config.joint_drive_type = "force"
         importer_config.run_asset_transformer = False
         imported = URDFImporter(importer_config).import_urdf()
         if not imported:
             raise RuntimeError("Isaac Sim URDF importer did not produce a USD stage")
-        cached = Path(imported).resolve()
+        imported = Path(imported).resolve()
+        imported_stage = Usd.Stage.Open(str(imported))
+        if imported_stage is None:
+            raise RuntimeError(f"Could not reopen the imported robot USD: {imported}")
+        cached = imported.with_suffix(".usdc")
+        if not imported_stage.GetRootLayer().Export(str(cached), "GridSim optimized binary robot USD"):
+            raise RuntimeError(f"Could not write the optimized binary USD: {cached}")
+        if not cached.is_file():
+            raise RuntimeError(f"Binary USD export did not create a file: {cached}")
         MANIFEST_PATH.write_text(json.dumps({
             "usd_path": str(cached), "urdf_sha256": urdf_hash,
-            "collision_type": "Convex Hull",
+            "collision_type": "Bounding Cube",
+            "collision_from_visuals": True,
+            "merge_mesh": True,
+            "usd_format": "usdc",
         }, indent=2) + "\n")
 
     # Keep generated colliders/material meshes in their own USD. The Simulation stage
