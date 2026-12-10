@@ -549,6 +549,8 @@ class Window(QMainWindow):
         self.pass_spacing.setSuffix(" mm")
         self.pass_spacing.valueChanged.connect(self.update_pass_status)
         form.addRow("MANUAL HORIZONTAL STEP (mm)", self.pass_spacing)
+        self.dual_view = QCheckBox("Dual view · 2 photos 180° apart with PINE A")
+        form.addRow("CAPTURE MODE", self.dual_view)
         self.start_current = QCheckBox("Start at current Zaber position")
         self.start_current.setChecked(True)
         self.fields["start"].setEnabled(False)
@@ -1020,7 +1022,7 @@ class Window(QMainWindow):
 
     def required_devices(self):
         required = set()
-        if self.require_pine.isChecked():
+        if self.require_pine.isChecked() or self.dual_view.isChecked():
             required.add("pine")
         if self.require_zaber.isChecked():
             required.add("zaber")
@@ -1041,7 +1043,9 @@ class Window(QMainWindow):
         config.update(start_current=self.start_current.isChecked(), output=self.output.text().strip(),
                       pass_count=self.pass_count.value(),
                       pass_spacing_mm=self.pass_spacing.value(),
-                      require_pine=self.require_pine.isChecked())
+                      require_pine=self.require_pine.isChecked() or self.dual_view.isChecked(),
+                      dual_view=self.dual_view.isChecked(),
+                      pine_units_per_revolution=dict(self.pine_units_per_revolution))
         self.progress.setValue(0)
         self.bridge.submit("record", config)
 
@@ -1073,7 +1077,7 @@ class Window(QMainWindow):
             button.setEnabled(key in self.connected and not self.busy and not self.detection_running
                               and not button.property("working"))
         scan_devices_ready = (self.phone and "zaber" in self.connected and self.zaber_homed
-                              and (not self.require_pine.isChecked()
+                              and (not (self.require_pine.isChecked() or self.dual_view.isChecked())
                                    or {"pine1", "pine2"}.issubset(self.connected)))
         self.record.setText("SCANNING…" if self.scan_active else "SCAN")
         self.record.setEnabled(scan_devices_ready and not self.busy and not self.detection_running
