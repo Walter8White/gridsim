@@ -31,7 +31,7 @@ class Bridge(QObject):
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.jobs = set()
-        self.station = Station(self.event.emit, args.demo)
+        self.station = Station(self.event.emit, args.demo or args.simulation, simulation=args.simulation)
         try:
             self.loop.run_until_complete(self.station.start(args.host, args.port))
         except Exception as exc:
@@ -292,7 +292,8 @@ class Window(QMainWindow):
     def __init__(self, bridge, args):
         super().__init__()
         self.bridge = bridge
-        self.demo_mode = args.demo
+        self.simulation_mode = args.simulation
+        self.demo_mode = args.demo or args.simulation
         self.connected = set()
         self.busy = False
         self.phone = False
@@ -312,7 +313,8 @@ class Window(QMainWindow):
         self.scan_active = False
         self.detected_details = {"pine": None, "zaber": None}
         self.frame_time = 0
-        self.setWindowTitle("GridSim · Motor control station" + (" · DEMO" if args.demo else ""))
+        mode_label = " · Simulation" if args.simulation else " · DEMO" if args.demo else ""
+        self.setWindowTitle("GridSim · Motor control station" + mode_label)
         screen = QApplication.primaryScreen()
         available = screen.availableGeometry() if screen is not None else None
         if available is None:
@@ -333,8 +335,8 @@ class Window(QMainWindow):
         product_name = QLabel("CONTROL STATION")
         product_name.setStyleSheet("font: 700 19px Helvetica; color: #000000; letter-spacing: 1px")
         brand_row.addWidget(product_name)
-        if args.demo:
-            demo_tag = QLabel("DEMO")
+        if args.demo or args.simulation:
+            demo_tag = QLabel("Simulation" if args.simulation else "DEMO")
             demo_tag.setStyleSheet("font: 700 11px 'DejaVu Sans Mono'; color: #DB000D; padding: 5px 9px; border: 1px solid #DB000D")
             brand_row.addWidget(demo_tag)
         brand_row.addStretch()
@@ -433,6 +435,8 @@ class Window(QMainWindow):
             self.speeds[key] = speed
             column.addWidget(speed)
             button = QPushButton("Home to switch" if key == "zaber" else "Set visual reference")
+            if self.simulation_mode and key == "zaber":
+                button.setText("Home simulated axis")
             button.setProperty("working", False)
             self.reference_buttons[key] = button
             self.reference_button_text[key] = button.text()
@@ -461,6 +465,8 @@ class Window(QMainWindow):
         self.require_zaber = QCheckBox("Zaber")
         self.require_zaber.setChecked(True)
         self.require_iphone = QCheckBox("iPhone")
+        if self.simulation_mode:
+            self.require_iphone.setText("Isaac Sim camera")
         self.require_iphone.setChecked(True)
         for toggle in (self.require_pine, self.require_zaber, self.require_iphone):
             toggle.toggled.connect(self.device_requirements_changed)
@@ -967,7 +973,7 @@ class Window(QMainWindow):
             field.setDecimals(1)
             field.setSingleStep(10)
             field.setValue(self.pine_units_per_revolution[key])
-            field.valueChanged.connect(lambda value, k=key: self.pine_units_per_revolution.__setitem__(k, value))
+            field.valueChanged.connect(lambda value, k=key: self.set_pine_units_per_revolution(k, value))
             self.pine_units_fields[key] = field
             form.addRow(title, field)
         layout.addLayout(form)
@@ -982,6 +988,10 @@ class Window(QMainWindow):
         layout.addWidget(self.manual_detect)
         self.settings_dialog = dialog
         dialog.show()
+
+    def set_pine_units_per_revolution(self, key, value):
+        self.pine_units_per_revolution[key] = float(value)
+        self.bridge.submit("set_pine_units_per_revolution", dict(self.pine_units_per_revolution))
 
     def format_device_details(self):
         zaber_state = ("HOMING" if self.zaber_homing else "CONNECTED · HOMED" if self.zaber_homed
@@ -1082,7 +1092,7 @@ class Window(QMainWindow):
         for widget in (self.camera_device, self.camera_resolution, self.focus_lock, self.focus_position,
                        self.exposure_lock, self.iso, self.shutter, self.exposure_bias,
                        self.white_balance_lock, self.photogrammetry, self.unlock_camera):
-            widget.setEnabled(self.phone and not self.busy)
+            widget.setEnabled(self.phone and not self.busy and not self.simulation_mode)
         self.detect.setEnabled(not self.busy and not self.detection_running)
         loop_ready = {"pine1", "pine2", "zaber"}.issubset(self.connected) and self.zaber_homed
         self.loop_demo_button.setEnabled(self.loop_demo_active or self.loop_demo_starting or
@@ -1093,7 +1103,7 @@ class Window(QMainWindow):
         zaber_state = ("HOMING" if self.zaber_homing else "CONNECTED" if self.zaber_homed
                        else "HOME REQUIRED" if "zaber" in self.connected else "DISCONNECTED")
         self._set_status_badge(self.zaber_status, "ZABER", zaber_state)
-        self._set_status_badge(self.iphone_status, "iPHONE", self.phone)
+        self._set_status_badge(self.iphone_status, "SIM CAM" if self.simulation_mode else "iPHONE", self.phone)
         if hasattr(self, "device_details"):
             self.device_details.setText(self.format_device_details())
         self.phone_connect.setEnabled(self.phone or self.station_ready)
@@ -1233,7 +1243,7 @@ class Window(QMainWindow):
                 self.camera_status.setText("CAMERA · waiting for frames")
             else:
                 self.camera.clear()
-                self.camera.setText("iPhone disconnected")
+                self.camera.setText("Isaac Sim disconnected" if self.simulation_mode else "iPhone disconnected")
                 self.camera_status.setText("CAMERA · disconnected")
                 self.frame_time = 0
             self.refresh()
@@ -1354,9 +1364,13 @@ class Window(QMainWindow):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--demo", action="store_true")
+    parser.add_argument("--simulation", action="store_true",
+                        help="Use simulated motor drives and an Isaac Sim camera client")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
+    if args.demo and args.simulation:
+        parser.error("--demo and --simulation are separate modes")
     if sys.version_info < (3, 11):
         parser.error("The control station requires Python 3.11 or newer")
     app = QApplication(sys.argv[:1])

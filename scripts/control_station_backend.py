@@ -56,9 +56,10 @@ def scan_positions(start, end, step, limit=1000):
 
 
 class Station:
-    def __init__(self, emit, demo=False):
+    def __init__(self, emit, demo=False, simulation=False):
         self.emit = emit
-        self.demo = demo
+        self.simulation = bool(simulation)
+        self.demo = bool(demo or simulation)
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zaber")
         self.pine = None
         self.pine_address = None
@@ -106,6 +107,9 @@ class Station:
         self.zaber_force_target_update = False
         self.motion_epoch = 0
         self.speeds = {"pine1": 1, "pine2": 1, "zaber": 10.}
+        self.pine_units_per_revolution = {"pine1": 200., "pine2": 200.}
+        self.simulation_last_publish = 0.
+        self.simulation_home_future = None
 
     def status(self, message):
         self.emit("status", message)
@@ -119,8 +123,35 @@ class Station:
 
     async def set_camera_setting(self, settings):
         if not self.phone:
-            raise RuntimeError("GridCapture is not connected")
+            raise RuntimeError("Camera endpoint is not connected")
         await self.phone.send(json.dumps({"type": "camera_settings", "settings": settings}))
+
+    def set_pine_units_per_revolution(self, values):
+        for key in self.pine_units_per_revolution:
+            value = float(values.get(key, self.pine_units_per_revolution[key]))
+            if math.isfinite(value) and value > 0:
+                self.pine_units_per_revolution[key] = value
+
+    async def publish_simulation_control(self, force=False):
+        if not self.simulation or self.phone is None:
+            return
+        now = time.monotonic()
+        if not force and now - self.simulation_last_publish < .08:
+            return
+        self.simulation_last_publish = now
+        demands = {}
+        for key in ("pine1", "pine2", "zaber"):
+            value, stamp = self.demands.get(key, (0., 0.))
+            demands[key] = value if now - stamp < .4 else 0.
+        await self.phone.send(json.dumps({
+            "type": "simulation_control",
+            "targets": {**self.pine_targets, "zaber": self.zaber_target},
+            "demands": demands,
+            "speeds": self.speeds,
+            "pine_units_per_revolution": self.pine_units_per_revolution,
+            "stop": not any(demands.values()) and all(v is None for v in self.pine_targets.values())
+                    and self.zaber_target is None,
+        }))
 
     async def serial(self, function, *args, **kwargs):
         import functools
@@ -158,13 +189,20 @@ class Station:
             self.status(f"Bonjour unavailable ({exc}); use manual iPhone address")
         self.ticker = asyncio.create_task(self.tick())
         self.watchdog = asyncio.create_task(self.watch_deadman())
-        self.status(f"Listening for GridCapture on port {port}" + (" — DEMO: simulated motors" if self.demo else ""))
+        suffix = " — Simulation: waiting for Isaac Sim" if self.simulation else " — DEMO: simulated motors" if self.demo else ""
+        self.status(f"Listening for GridCapture on port {port}" + suffix)
 
     async def phone_client(self, socket, _path=None):
         request_path = (_path or getattr(socket, "path", None) or
                         getattr(getattr(socket, "request", None), "path", None))
         if request_path in {"/preview", "/preview/"}:
             await self.preview_client(socket)
+            return
+        if self.simulation and request_path not in {"/simulation", "/simulation/"}:
+            await socket.close(code=1008, reason="Simulation mode accepts Isaac Sim on /simulation")
+            return
+        if not self.simulation and request_path in {"/simulation", "/simulation/"}:
+            await socket.close(code=1008, reason="Start the control station with --simulation")
             return
         if self.phone is not None:
             await socket.close(code=1013, reason="An iPhone is already connected")
@@ -185,6 +223,22 @@ class Station:
                     if message.get("type") == "camera_state":
                         self.emit("camera_state", message)
                         continue
+                    if message.get("type") == "simulation_state" and self.simulation:
+                        positions = message.get("positions") or {}
+                        for key in self.position:
+                            value = positions.get(key)
+                            if isinstance(value, (int, float)) and math.isfinite(value):
+                                self.position[key] = float(value)
+                        if "homed" in message:
+                            self.zaber_homed = bool(message["homed"])
+                            self.emit("zaber_homed", self.zaber_homed)
+                            if self.zaber_homed and self.simulation_home_future is not None and not self.simulation_home_future.done():
+                                self.simulation_home_future.set_result(True)
+                        self.emit("positions", dict(self.position))
+                        continue
+                    if message.get("type") == "simulation_status" and self.simulation:
+                        self.status(message.get("message", "Isaac Sim Simulation connected"))
+                        continue
                     if message.get("type") in {"capture_exposed", "capture_ready",
                                                 "capture_upload_start", "capture_result"}:
                         await self.handle_capture_message(raw)
@@ -195,8 +249,15 @@ class Station:
         finally:
             self.phone = None
             self.emit("phone", False)
+            if self.simulation:
+                self.connected.clear()
+                self.zaber_homed = False
+                self.emit("connected", [])
+                self.emit("zaber_homed", False)
+                if self.simulation_home_future is not None and not self.simulation_home_future.done():
+                    self.simulation_home_future.set_exception(RuntimeError("Isaac Sim Simulation disconnected during homing"))
             await self.stop()
-            self.status("iPhone disconnected")
+            self.status("Isaac Sim Simulation disconnected" if self.simulation else "iPhone disconnected")
 
     async def preview_client(self, socket):
         if self.preview_phone is not None:
@@ -316,6 +377,8 @@ class Station:
         if automatic and self.zaber_target is not None and abs(self.zaber_speed) > .1:
             return
         required_devices = set(("pine", "zaber") if required_devices is None else required_devices)
+        if self.simulation and self.phone is None:
+            raise RuntimeError("Launch the Isaac Sim Simulation scene before detecting simulated devices")
         if "pine" in required_devices and motor1 == motor2:
             raise ValueError("Choose two different PINE ports")
         self.detecting = True
@@ -325,6 +388,11 @@ class Station:
             self.motor_ports = (motor1, motor2)
             if self.demo:
                 self.connected = {"pine1", "pine2", "zaber"}
+                if self.simulation:
+                    self.zaber_homed = False
+                    self.emit("zaber_homed", False)
+                    self.status("Simulated PINE drives connected · Zaber awaits homing")
+                    return
                 self.position["zaber"] = 0.
                 self.zaber_homed = True
                 self.emit("zaber_homed", True)
@@ -547,6 +615,8 @@ class Station:
 
     async def update_zaber_servo(self, epoch):
         """Track a target with the Zaber's built-in position controller."""
+        if self.simulation:
+            return
         if self.demo:
             if self.zaber_velocity_jog:
                 value, stamp = self.demands.get("zaber", (0., 0.))
@@ -609,7 +679,9 @@ class Station:
                             continue
                         demand, stamp = self.demands.get(key, (0., 0.))
                         value = demand if time.monotonic() - stamp < .4 else 0.
-                        if key == "zaber":
+                        if self.simulation:
+                            continue
+                        elif key == "zaber":
                             await self.update_zaber_servo(epoch)
                             if not self.demo:
                                 await self.read_zaber()
@@ -641,6 +713,7 @@ class Station:
                                 step = (1 if value > 0 else -1) * max(1, round(abs(value) * 10))
                                 await self.pine_command("MPS", motor, current + step, self.speeds[key])
                     self.emit("positions", dict(self.position))
+                    await self.publish_simulation_control()
             except Exception as exc:
                 self.status(f"Motor fault: {exc}")
                 await self.stop()
@@ -697,6 +770,11 @@ class Station:
                 await self.serial(self.axis.stop, wait_until_idle=False)
             except Exception as exc:
                 self.status(f"Zaber stop failed: {exc}")
+        if self.simulation and self.phone is not None:
+            try:
+                await self.publish_simulation_control(force=True)
+            except Exception as exc:
+                self.status(f"Simulation stop command failed: {exc}")
         # An accepted PINE position move cannot be cancelled via a verified BLE stop command.
         self.emit("busy", False)
 
@@ -760,7 +838,27 @@ class Station:
                     "pine1": centers["pine1"] + round(phase * units["pine1"] / 8),
                     "pine2": centers["pine2"] - round(phase * units["pine2"] / 8),
                 }
-                if self.demo:
+                if self.simulation:
+                    self.pine_targets.update(pine_targets)
+                    self.zaber_target = endpoint
+                    self.zaber_tracking = True
+                    await self.publish_simulation_control(force=True)
+                    timeout = max(
+                        abs(endpoint - self.position["zaber"]) / 40.,
+                        *(abs(target - self.position[key]) / max(1., self.speeds[key] * 10.)
+                          for key, target in pine_targets.items()),
+                    ) + 10.
+                    deadline = time.monotonic() + timeout
+                    while self.loop_demo_running and epoch == self.motion_epoch:
+                        zaber_done = abs(self.position["zaber"] - endpoint) <= ZABER_POSITION_TOLERANCE_MM
+                        pine_done = all(abs(self.position[key] - target) <= 2 for key, target in pine_targets.items())
+                        if zaber_done and pine_done:
+                            break
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Isaac Sim did not complete the Loop demo move")
+                        await self.publish_simulation_control(force=True)
+                        await asyncio.sleep(.05)
+                elif self.demo:
                     start_zaber = self.position["zaber"]
                     start_pine = {key: self.position[key] for key in pine_targets}
                     durations = [abs(endpoint - start_zaber) / 40.]
@@ -820,10 +918,26 @@ class Station:
     async def home_zaber(self):
         if self.loop_demo_running or self.loop_demo_starting:
             raise RuntimeError("Stop Loop demo before homing")
-        if self.demo:
-            self.position["zaber"] = 0.
-            self.zaber_homed = True
-            self.emit("zaber_homed", True)
+        if self.simulation:
+            if self.phone is None:
+                raise RuntimeError("Isaac Sim Simulation camera is not connected")
+            self.simulation_home_future = asyncio.get_running_loop().create_future()
+            self.zaber_homed = False
+            self.homing = True
+            self.emit("busy", True)
+            self.emit("zaber_homed", False)
+            self.emit("zaber_homing", True)
+            try:
+                await self.phone.send(json.dumps({"type": "simulation_home"}))
+                async with asyncio.timeout(120):
+                    await asyncio.shield(self.simulation_home_future)
+            except TimeoutError as exc:
+                raise RuntimeError("Isaac Sim did not finish homing the simulated Zaber") from exc
+            finally:
+                self.homing = False
+                self.emit("busy", False)
+                self.emit("zaber_homing", False)
+                self.simulation_home_future = None
             return
         if self.axis is None:
             raise RuntimeError("Zaber axis is not connected")
@@ -933,6 +1047,8 @@ class Station:
         if self.scan or self.detecting or self.homing or self.loop_demo_running or self.loop_demo_starting:
             raise RuntimeError("An operation is already active")
         if not self.phone or "zaber" not in self.connected or not self.zaber_homed:
+            if self.simulation:
+                raise RuntimeError("Connect the Isaac Sim Simulation scene and home the simulated Zaber first")
             raise RuntimeError("Connect GridCapture and home the Zaber first")
         if config.get("require_pine") and not {"pine1", "pine2"}.issubset(self.connected):
             raise RuntimeError("PINE II is selected as a required device but is disconnected")
@@ -942,6 +1058,9 @@ class Station:
         targets = scan_positions(campaign["start_mm"], config["end"], config["step"])
         if any(target < 0 or target > self.zaber_travel_mm for target in targets):
             raise ValueError(f"Scan positions must stay within 0–{self.zaber_travel_mm:g} mm")
+        previous_zaber_speed = self.speeds["zaber"]
+        if self.simulation:
+            self.speeds["zaber"] = float(config["speed"])
         pass_index = campaign["next_pass"]
         pass_offset_mm = pass_index * campaign["spacing_mm"]
         pass_offset_cm = pass_offset_mm / 10.0
@@ -1034,7 +1153,20 @@ class Station:
         async def move_to(target_mm, check_failures=True):
             while True:
                 interrupted = False
-                if self.demo:
+                if self.simulation:
+                    self.zaber_target = float(target_mm)
+                    self.zaber_tracking = True
+                    self.zaber_target_updated = time.monotonic()
+                    await self.publish_simulation_control(force=True)
+                    timeout = abs(target_mm - self.position["zaber"]) / max(.001, config["speed"]) + 10.
+                    deadline = time.monotonic() + timeout
+                    while abs(self.position["zaber"] - target_mm) > ZABER_POSITION_TOLERANCE_MM:
+                        if self.scan is not asyncio.current_task():
+                            raise asyncio.CancelledError
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Isaac Sim did not reach the requested Zaber position")
+                        await asyncio.sleep(.05)
+                elif self.demo:
                     self.position["zaber"] = target_mm
                 else:
                     await self.serial(self.axis.move_absolute, self.zaber_station_to_device_mm(target_mm),
@@ -1209,6 +1341,8 @@ class Station:
                 continuing = True
                 await self.record({**config, "_continuation": True})
         finally:
+            if self.simulation:
+                self.speeds["zaber"] = previous_zaber_speed
             self.scan = None
             await self.stop()
             if not continuing:

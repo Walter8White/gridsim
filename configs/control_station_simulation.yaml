@@ -1,0 +1,47 @@
+# Provisional mapping for the Isaac Sim scene. Adjust motor joint names/directions if
+# the Onshape assembly's anonymous revolute joints do not match the hardware.
+station:
+  host: 127.0.0.1
+  port: 8765
+  websocket_path: /simulation
+
+robot:
+  prim_path: /a_lst1500x_e
+  zaber:
+    joint: slider_2
+    station_travel_mm: 1500.0
+    joint_lower_m: -1.598
+    joint_upper_m: 0.851996
+    max_speed_mm_s: 100.0
+    max_force_n: 120.0
+    stiffness: 4000.0
+    damping: 400.0
+  pine1:
+    joint: revolute_3
+    direction: 1.0
+    max_speed_rad_s: 1.2
+    max_torque_nm: 2.0
+    stiffness: 40.0
+    damping: 4.0
+  pine2:
+    joint: revolute_4
+    direction: 1.0
+    max_speed_rad_s: 1.2
+    max_torque_nm: 2.0
+    stiffness: 40.0
+    damping: 4.0
+
+camera:
+  parent_prim: /a_lst1500x_e/Geometry/root/part_1_1
+  translation_m: [0.0, -0.35, 0.25]
+  # USD camera looks down local -Z; this rotation points it toward local +Y.
+  orientation_wxyz: [0.7071068, 0.7071068, 0.0, 0.0]
+  resolution_width: 640
+  resolution_height: 480
+  tick_rate_hz: 5.0
+  focal_length_mm: 24.0
+
+facade:
+  # Simple visual target for initial camera integration; tune to the CAD frame.
+  center_m: [0.0, 4.5, 2.0]
+  size_m: [12.0, 0.08, 4.0]

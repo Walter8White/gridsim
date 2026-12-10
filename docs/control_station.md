@@ -20,6 +20,41 @@ python scripts/control_station.py --demo
 Demo mode simulates all three motors; it still accepts a real GridCapture
 connection for preview and photo uploads. It does not connect to hardware.
 
+## Isaac Sim simulation mode
+
+The desktop control station commands the Isaac Sim articulation,
+and an RTX camera mounted on the moving carriage supplies preview frames and
+captured JPEGs. Isaac connects to the station over its existing WebSocket
+capture protocol; no iPhone or ROS 2 bridge is needed for this control/capture
+loop.
+
+```bash
+cd ~/deploya/gridsim
+source .venv/bin/activate
+python -m pip install -e '.[station]'
+ISAAC_SIM_DIR="$HOME/isaacsim/_build/linux-x86_64/release" \
+  CONTROL_STATION_PYTHON="$VIRTUAL_ENV/bin/python" \
+  ./scripts/isaac/run_control_station_simulation.sh
+```
+
+The launcher starts the station and Isaac Sim together. Press **Detect**, then
+**Home simulated axis**. The UI controls the imported articulation using
+position drives with speed and effort limits; scans save through the normal
+session/image/metadata workflow. The simulation scene is a small USD wrapper around the
+imported robot USD, with a visual facade target and an RTX camera attached to
+the `slider_2` carriage.
+
+The first import builds convex-hull collisions and can take a while. Subsequent
+launches reuse the cached robot USD. Joint mappings, camera pose, resolution,
+and drive parameters are in `configs/control_station_simulation.yaml`. `slider_2` is
+the identified carriage joint; `revolute_3` and `revolute_4` are provisional
+PINE mappings because the exported CAD gives its revolute joints generic
+names. Adjust them if those joints do not correspond to the two real drives.
+
+This simulation currently models mechanical motion and rendered images. It does
+not yet model electrical current, battery consumption, or the rack-and-pinion
+coupling; those need calibrated motor properties and a joint coupling model.
+
 ## Connect
 
 The station scans automatically at startup and retries missing devices every
