@@ -907,7 +907,10 @@ class Station:
         if not 1 <= pass_count <= 100 or not math.isfinite(spacing_mm):
             raise ValueError("Pass count must be 1–100 and horizontal step must be finite")
         signature = tuple(config.get(key) for key in
-                          ("start_current", "start", "end", "step", "speed", "settle", "timeout", "output")) + (pass_count, spacing_mm)
+                          ("start_current", "start", "end", "step", "speed", "settle", "timeout", "output", "dual_view")) + (
+                              pass_count, spacing_mm,
+                              (config.get("pine_units_per_revolution") or {}).get("pine1") if config.get("dual_view") else None,
+                          )
         campaign = self.manual_pass_campaign
         if campaign is None:
             session = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -936,6 +939,10 @@ class Station:
             raise RuntimeError("Connect GridCapture and home the Zaber first")
         if config.get("require_pine") and not {"pine1", "pine2"}.issubset(self.connected):
             raise RuntimeError("PINE II is selected as a required device but is disconnected")
+        dual_view = bool(config.get("dual_view", False))
+        pine_units = float((config.get("pine_units_per_revolution") or {}).get("pine1", 0))
+        if dual_view and ("pine1" not in self.connected or not math.isfinite(pine_units) or pine_units <= 0):
+            raise RuntimeError("Dual view requires connected PINE A and its raw units per revolution setting")
         if not all(math.isfinite(config[k]) for k in ("speed", "settle", "timeout")) or config["speed"] <= 0 or config["settle"] < 0 or config["timeout"] <= 0:
             raise ValueError("Invalid speed, settle time or timeout")
         campaign = self._prepare_manual_pass_campaign(config)
@@ -960,7 +967,7 @@ class Station:
         pending_captures = []
         self.capture_timeout_s = config["timeout"]
 
-        async def request_photo(index, target, attempt=0):
+        async def request_photo(index, target, attempt=0, view_index=0):
             capture_id = f"{session}-p{pass_index:02d}-{index:05d}"
             if attempt:
                 capture_id += f"-r{attempt}"
@@ -972,6 +979,7 @@ class Station:
                        "pass_index": pass_index,
                        "pass_capture_index": index,
                        "global_capture_index": global_capture_index + index,
+                       "dual_view_index": view_index if dual_view else None,
                        "x_offset_cm": pass_offset_cm,
                        "x_offset_m": pass_offset_cm / 100.0,
                        "sent_at": utc_now()}
@@ -994,7 +1002,8 @@ class Station:
                 await move_to(entry["target"], check_failures=False)
                 await asyncio.sleep(config["settle"])
                 capture_id, command, job, deadline = await request_photo(
-                    entry["index"], entry["target"], attempt
+                    entry["index"], entry["target"], attempt,
+                    view_index=entry.get("view_index", 0)
                 )
                 entry.update(capture_id=capture_id, command=command, job=job,
                              deadline=deadline, attempt=attempt)
@@ -1069,12 +1078,29 @@ class Station:
             except TimeoutError:
                 raise RuntimeError(f"Timed out waiting for iPhone {description}")
 
+        async def move_pine1(target):
+            key, motor = "pine1", self.motor_ports[0]
+            if self.demo:
+                self.position[key] = target
+                self.emit("positions", dict(self.position))
+                return
+            await self.pine_command("MPS", motor, target, self.speeds[key])
+            self.pine_commanded_targets[key] = target
+            async with asyncio.timeout(300):
+                while True:
+                    self.position[key] = await self.pine_command("MGP", motor, position=True)
+                    self.emit("positions", dict(self.position))
+                    if abs(self.position[key] - target) <= 2:
+                        return
+                    await asyncio.sleep(.1)
+
         async def save_result(command, result):
             with (directory / "manifest.jsonl").open("a") as log:
                 log.write(json.dumps({**command, "iphone_result": result,
                                       "ack_received_at": utc_now()}) + "\n")
 
         continuing = False
+        initial_pine1 = None
         try:
             (directory / "images").mkdir(parents=True, exist_ok=True)
             (directory / "metadata").mkdir(exist_ok=True)
@@ -1085,11 +1111,41 @@ class Station:
                 from zaber_motion import Units
                 await self.serial(self.axis.settings.set, "maxspeed", config["speed"], Units.VELOCITY_MILLIMETRES_PER_SECOND)
             current_target = None
+            if dual_view and not self.demo:
+                self.position["pine1"] = await self.pine_command("MGP", self.motor_ports[0], position=True)
+            initial_pine1 = round(self.position["pine1"]) if dual_view else None
             for index, target in enumerate(targets):
                 if current_target != target:
                     await move_to(target)
                     current_target = target
                 await asyncio.sleep(config["settle"])
+                if dual_view:
+                    half_turn = round(pine_units / 2)
+                    for view_index, pine_target in enumerate((initial_pine1, initial_pine1 + half_turn)):
+                        if round(self.position["pine1"]) != pine_target:
+                            await move_pine1(pine_target)
+                        photo_index = index * 2 + view_index
+                        capture_id, command, job, deadline = await request_photo(
+                            photo_index, target, view_index=view_index
+                        )
+                        entry = {"index": photo_index, "target": target,
+                                 "capture_id": capture_id, "command": command,
+                                 "job": job, "deadline": deadline,
+                                 "attempt": 0, "handled": False,
+                                 "view_index": view_index}
+                        pending_captures.append(entry)
+                        try:
+                            await await_capture_future(job.exposed, min(5., config["timeout"]), "exposure signal")
+                        except Exception as exc:
+                            await handle_failed_capture(entry, str(exc))
+                            capture_id, command, job, deadline = (
+                                entry["capture_id"], entry["command"],
+                                entry["job"], entry["deadline"]
+                            )
+                        await await_capture_future(job.ready, config["timeout"], "camera ready")
+                    await move_pine1(initial_pine1)
+                    self.emit("progress", ((index + 1) * 2, len(targets) * 2))
+                    continue
                 capture_id, command, job, deadline = await request_photo(index, target)
                 capture_entry = {"index": index, "target": target,
                                  "capture_id": capture_id, "command": command,
@@ -1159,8 +1215,12 @@ class Station:
                         await move_to(target)
                         current_target = target
                     await asyncio.sleep(config["settle"])
+                    retry_view = entry.get("view_index", 0)
+                    if dual_view:
+                        await move_pine1(initial_pine1 + round(pine_units / 2) * retry_view)
                     capture_id, command, job, deadline = await request_photo(
-                        index, target, entry.get("attempt", 0) + 1
+                        index, target, entry.get("attempt", 0) + 1,
+                        view_index=entry.get("view_index", 0)
                     )
                     entry.update(capture_id=capture_id, command=command, job=job,
                                  deadline=deadline, attempt=entry.get("attempt", 0) + 1)
@@ -1170,6 +1230,8 @@ class Station:
                         result = await await_capture_future(job.result, config["timeout"], "photo upload")
                     except Exception as exc:
                         result = {"success": False, "error": str(exc)}
+                    if dual_view:
+                        await move_pine1(initial_pine1)
                 if result.get("success"):
                     await save_result(command, result)
                     width = result.get("actual_image_width")
@@ -1181,7 +1243,7 @@ class Station:
                         tag = "" if actual == requested else " · RESOLUTION MISMATCH"
                         self.status(f"PHOTO SAVED · {width} × {height} px{tag}")
             campaign["next_pass"] += 1
-            campaign["global_capture_index"] += len(targets)
+            campaign["global_capture_index"] += len(targets) * (2 if dual_view else 1)
             completed = campaign["next_pass"]
             all_complete = completed == campaign["pass_count"]
             if not all_complete:
@@ -1192,7 +1254,8 @@ class Station:
                                          "offset_mm": pass_offset_mm,
                                          "directory": str(directory),
                                          "all_complete": all_complete})
-            self.status(f"Pass {completed}/{campaign['pass_count']} complete · {len(targets)} photos · x={pass_offset_mm:.1f} mm")
+            photo_count = len(targets) * (2 if dual_view else 1)
+            self.status(f"Pass {completed}/{campaign['pass_count']} complete · {photo_count} photos · x={pass_offset_mm:.1f} mm")
             if self.phone:
                 await self.phone.send(json.dumps({"type": "pass_complete",
                                                   "completed": completed,
@@ -1210,6 +1273,11 @@ class Station:
                 await self.record({**config, "_continuation": True})
         finally:
             self.scan = None
+            if dual_view and initial_pine1 is not None:
+                try:
+                    await move_pine1(initial_pine1)
+                except Exception as exc:
+                    self.status(f"Could not return PINE A to its starting angle: {exc}")
             await self.stop()
             if not continuing:
                 self.scan_active = False
