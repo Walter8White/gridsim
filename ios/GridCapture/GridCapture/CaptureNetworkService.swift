@@ -47,8 +47,8 @@ final class CaptureNetworkService: ObservableObject {
     func sendPreview(_ jpeg: Data) {
         guard previewEnabled, state == .connected, !previewSending, previewSocket != nil else { return }
         previewSending = true
-        enqueuePreviewSend { [generation = previewGeneration] previewSocket in
-            defer { if generation == previewGeneration { previewSending = false } }
+        enqueuePreviewSend { [generation = self.previewGeneration] previewSocket in
+            defer { if generation == self.previewGeneration { self.previewSending = false } }
             do {
                 let data = try JSONSerialization.data(withJSONObject: ["type": "preview", "jpeg": jpeg.base64EncodedString()])
                 guard let text = String(data: data, encoding: .utf8) else { return }
