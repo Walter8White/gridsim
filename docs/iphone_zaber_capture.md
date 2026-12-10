@@ -95,9 +95,9 @@ On branch `iphone-pix4d`, open **Camera settings** in GridCapture:
   locked. Use **End pass / unlock controls** to adjust the next pass. Unlocking
   enables controls but preserves the current camera values until changed.
   The remote capture commands do not reset these locks between photos/passes.
-- Captures use JPEG compression quality 1.0 and photo-quality priority, with
-  flash off. Video stabilization is disabled; no digital zoom is requested.
-  Apple's computational still-photo processing may still affect framing.
+- Captures use JPEG compression quality 0.75 and speed priority, with flash
+  off. Video stabilization is disabled; no digital zoom is requested. This
+  favors capture cadence and smaller uploads over maximum still-image quality.
 
 ### 24 MP and actual image dimensions
 
@@ -106,8 +106,9 @@ selected, GridCapture requests Photos read/write access, creates a library asset
 from the proxy, requests the processed full-quality data and only then saves and
 uploads the final JPEG. The Photos copy remains in the library. Denying access
 reports an error; direct 12/48 MP capture does not require Photos access. Deferred
-processing can increase capture latency; increase `--capture-timeout-s` on Linux
-if needed. Do not treat the proxy as a completed full-resolution photo.
+processing can increase capture latency even with speed priority; 12 MP is the
+fastest default. Increase `--capture-timeout-s` on Linux if needed. Do not
+treat the proxy as a completed full-resolution photo.
 
 AVFoundation specifies a maximum, not a guaranteed final size. The overlay shows
 actual saved dimensions and capture latency after each shot and reports a size

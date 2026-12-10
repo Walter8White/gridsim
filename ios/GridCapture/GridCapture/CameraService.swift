@@ -149,7 +149,8 @@ final class CameraService: NSObject, ObservableObject {
             $0.width == 4032 && $0.height == 3024
         }.map { PhotoDimensions(width: $0.width, height: $0.height) } ?? maximum
         output.maxPhotoDimensions = CMVideoDimensions(width: landscape12MP.width, height: landscape12MP.height)
-        output.maxPhotoQualityPrioritization = .quality
+        // Favor capture cadence over computational still-image processing.
+        output.maxPhotoQualityPrioritization = .speed
         output.isAutoDeferredPhotoDeliveryEnabled = false
         resolutionID = landscape12MP.id
         if next.isFocusModeSupported(.continuousAutoFocus) { next.focusMode = .continuousAutoFocus }
@@ -373,9 +374,9 @@ final class CameraService: NSObject, ObservableObject {
         connection.videoRotationAngle = angle
         state = .capturing
         let started = Date()
-        let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg, AVVideoCompressionPropertiesKey: [AVVideoQualityKey: 1.0]])
+        let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg, AVVideoCompressionPropertiesKey: [AVVideoQualityKey: 0.75]])
         settings.maxPhotoDimensions = CMVideoDimensions(width: metadata.selected_resolution.width, height: metadata.selected_resolution.height)
-        settings.photoQualityPrioritization = .quality
+        settings.photoQualityPrioritization = .speed
         settings.flashMode = .off
         // The legacy still-image stabilization switch is deprecated and ignored on modern devices.
         // Video stabilization is disabled on the connection; do not request a digital zoom/crop.
