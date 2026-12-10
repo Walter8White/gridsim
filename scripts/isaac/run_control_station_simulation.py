@@ -189,9 +189,9 @@ def create_or_open_robot_stage(config):
     lowest_z = float(extents[0][2]) if extents else 0.0
     ground = UsdGeom.Cube.Define(stage, "/World/Ground")
     ground.CreateSizeAttr(1.0)
-    ground_xf = UsdGeom.Xformable(ground.GetPrim())
-    ground_xf.AddTranslateOp().Set(Gf.Vec3d(0, 0, lowest_z - .025))
-    ground_xf.AddScaleOp().Set(Gf.Vec3f(100, 100, .05))
+    set_translation_and_scale(
+        ground.GetPrim(), (0, 0, lowest_z - .025), (100, 100, .05)
+    )
     UsdPhysics.CollisionAPI.Apply(ground.GetPrim())
     ground.CreateDisplayColorAttr([Gf.Vec3f(.35, .37, .40)])
     add_facade(stage, config)
@@ -211,12 +211,24 @@ def add_facade(stage, config):
     facade = config["facade"]
     box = UsdGeom.Cube.Define(stage, "/World/SimulationFacade")
     box.CreateSizeAttr(1.0)
-    xf = UsdGeom.Xformable(box.GetPrim())
     center = facade["center_m"]
     size = facade["size_m"]
-    xf.AddTranslateOp().Set(Gf.Vec3d(*center))
-    xf.AddScaleOp().Set(Gf.Vec3f(*(float(value) for value in size)))
+    set_translation_and_scale(box.GetPrim(), center, size)
     box.CreateDisplayColorAttr([Gf.Vec3f(.74, .72, .68)])
+
+
+def set_translation_and_scale(prim, translation, scale):
+    """Set cube transforms without duplicating the ops authored by Cube.Define."""
+    xform = UsdGeom.Xformable(prim)
+    ops = {op.GetOpType(): op for op in xform.GetOrderedXformOps()}
+    translate_op = ops.get(UsdGeom.XformOp.TypeTranslate)
+    scale_op = ops.get(UsdGeom.XformOp.TypeScale)
+    if translate_op is None:
+        translate_op = xform.AddTranslateOp()
+    if scale_op is None:
+        scale_op = xform.AddScaleOp()
+    translate_op.Set(Gf.Vec3d(*(float(value) for value in translation)))
+    scale_op.Set(Gf.Vec3f(*(float(value) for value in scale)))
 
 
 def make_jpeg(rgb):
