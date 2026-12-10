@@ -2,17 +2,18 @@
 """Linux motor control station. Run with --demo to simulate motors."""
 import argparse
 import asyncio
+import math
 import sys
 import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal, QObject, QEvent, QThread, QProcess
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QEvent, QThread, QProcess, QRectF, QPointF
 from PySide6.QtGui import QPixmap, QShortcut, QKeySequence, QTransform, QPainter, QPen, QColor, QImageReader
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QFormLayout, QLabel, QPushButton, QLineEdit, QSpinBox,
-    QDoubleSpinBox, QTabWidget, QGroupBox, QDial, QPlainTextEdit, QCheckBox,
+    QDoubleSpinBox, QTabWidget, QGroupBox, QPlainTextEdit, QCheckBox,
     QProgressBar, QSplitter, QSlider, QComboBox, QToolButton, QDialog,
     QFileDialog, QScrollArea, QMessageBox, QStackedWidget)
 from control_station_backend import Station
@@ -192,53 +193,94 @@ class FrameBoard(QWidget):
             self.selected.emit(str(self.paths[index]))
 
 
-class JogDial(QDial):
-    """Circular PINE position trim; mouse dragging changes a raw-position target."""
-    dragStarted = Signal()
+class PineAngleDial(QWidget):
+    """Full-circle angle selector; zero is the startup reference on +X."""
+    angleSelected = Signal(float)
+    TAU = 2 * math.pi
+    ORIGIN = 0.0
 
     def __init__(self):
         super().__init__()
-        self.setRange(-100, 100)
-        self.setValue(0)
-        self.setNotchesVisible(True)
-        self.setMinimumSize(140, 140)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.angle = 0.0
         self.held = False
-        self.anchor_position = 0.
+        self.setMinimumSize(150, 150)
+        self.setMaximumSize(190, 190)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setAccessibleName("PINE trigonometric angle wheel; zero at startup reference")
+        self.setToolTip("PINE angle · 0 at startup reference on +X · motor moves along the shortest arc")
+
+    def set_angle(self, angle):
+        self.angle = float(angle) % self.TAU
+        self.update()
+
+    def reset(self):
+        self.held = False
+
+    def angle_at(self, point):
+        dx = point.x() - self.width() / 2
+        dy = self.height() / 2 - point.y()
+        screen_angle = math.atan2(dy, dx)
+        return (screen_angle - self.ORIGIN) % self.TAU
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self.held = True
-            self.dragStarted.emit()
-            self.setProperty("jogging", True)
-            self.style().unpolish(self)
-            self.style().polish(self)
-            super().mousePressEvent(event)
+            self.set_angle(self.angle_at(event.position()))
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self.held:
+            self.set_angle(self.angle_at(event.position()))
+            event.accept()
 
     def mouseReleaseEvent(self, event):
-        super().mouseReleaseEvent(event)
-        self.reset()
+        if event.button() == Qt.MouseButton.LeftButton and self.held:
+            self.set_angle(self.angle_at(event.position()))
+            self.held = False
+            self.angleSelected.emit(self.angle)
+            event.accept()
 
-    def reset(self):
-        self.held = False
-        self.setProperty("jogging", False)
-        self.style().unpolish(self)
-        self.style().polish(self)
-
-    def wheelEvent(self, event):
-        event.ignore()
-
-    def keyPressEvent(self, event):
-        event.ignore()
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        side = min(self.width(), self.height())
+        center = QPointF(self.width() / 2, self.height() / 2)
+        radius = side * .39
+        painter.setPen(QPen(QColor("#344054"), 2))
+        painter.setBrush(QColor("#f8fafc"))
+        painter.drawEllipse(center, radius + 10, radius + 10)
+        painter.setPen(QPen(QColor("#98a2b3"), 1))
+        for index in range(8):
+            angle = self.ORIGIN + index * self.TAU / 8
+            ca, sa = math.cos(angle), math.sin(angle)
+            painter.drawLine(QPointF(center.x() + ca * (radius - 4), center.y() - sa * (radius - 4)),
+                             QPointF(center.x() + ca * (radius + 4), center.y() - sa * (radius + 4)))
+        painter.setPen(QPen(QColor("#d0d5dd"), 1))
+        painter.drawEllipse(center, radius * .57, radius * .57)
+        angle = self.ORIGIN + self.angle
+        endpoint = QPointF(center.x() + math.cos(angle) * radius * .82,
+                           center.y() - math.sin(angle) * radius * .82)
+        painter.setPen(QPen(QColor("#175cd3"), 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(center, endpoint)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#175cd3"))
+        painter.drawEllipse(endpoint, 7, 7)
+        painter.setPen(QColor("#344054"))
+        painter.drawText(QRectF(center.x() - 34, center.y() - 13, 68, 26),
+                         Qt.AlignmentFlag.AlignCenter, f"{self.angle:.2f} rad")
+        painter.setPen(QColor("#667085"))
+        painter.drawText(QRectF(center.x() + radius * .62, center.y() - 9, 24, 18),
+                         Qt.AlignmentFlag.AlignCenter, "0")
 
 
 class LinearAxis(QSlider):
-    """Fine absolute-position target while held; zero at the top."""
+    """Fine absolute-position target while held; zero at the bottom."""
     def __init__(self):
         super().__init__(Qt.Orientation.Vertical)
         self.travel_mm = 1500.
         self.setRange(0, 15000)  # 0.1 mm per slider step
-        self.setInvertedAppearance(True)
+        self.setInvertedAppearance(False)
         self.setTickPosition(QSlider.TickPosition.TicksBothSides)
         self.setTickInterval(2500)
         self.setMinimumHeight(220)
@@ -253,7 +295,7 @@ class LinearAxis(QSlider):
         self.setValue(min(self.value(), maximum))
 
     def update_target(self, event):
-        fraction = (event.position().y() - 12) / max(1, self.height() - 24)
+        fraction = (self.height() - 12 - event.position().y()) / max(1, self.height() - 24)
         self.setValue(round(max(0., min(1., fraction)) * self.maximum()))
 
     def mousePressEvent(self, event):
@@ -303,8 +345,13 @@ class Window(QMainWindow):
         self.positions = {"pine1": 0., "pine2": 0., "zaber": 0.}
         self.pine_target_active = {"pine1": False, "pine2": False}
         self.pine_targets_ui = {"pine1": None, "pine2": None}
-        demo_units = 200. if self.demo_mode else 0.
-        self.pine_units_per_revolution = {"pine1": demo_units, "pine2": demo_units}
+        self.pine_target_angles = {"pine1": None, "pine2": None}
+        # BFM Pan/Tilt axes: 1:32 gearbox and 0.001758°/step => 204800 steps/rev.
+        pan_tilt_units_per_revolution = 204800.
+        self.pine_units_per_revolution = {
+            "pine1": pan_tilt_units_per_revolution,
+            "pine2": pan_tilt_units_per_revolution,
+        }
         self.pine_units_fields = {}
         self.loop_demo_active = False
         self.loop_demo_starting = False
@@ -389,6 +436,7 @@ class Window(QMainWindow):
         self.dials = {}
         self.labels = {}
         self.pine_target_labels = {}
+        self.pine_angle_dials = {}
         self.axis_boxes = {}
         self.speeds = {}
         self.reference_buttons = {}
@@ -406,19 +454,21 @@ class Window(QMainWindow):
                 column.addWidget(target_readout)
                 self.pine_target_labels[key] = target_readout
             if key == "zaber":
-                self.zaber_min_label = QLabel("0 mm")
-                column.addWidget(self.zaber_min_label, alignment=Qt.AlignmentFlag.AlignHCenter)
-            dial = LinearAxis() if key == "zaber" else JogDial()
-            dial.valueChanged.connect(lambda _, k=key: self.send_jog(k))
-            if key == "zaber":
-                dial.sliderReleased.connect(self.release_zaber_target)
-            else:
-                dial.dragStarted.connect(lambda k=key, d=dial: setattr(d, "anchor_position", self.positions[k] - d.value()))
-                dial.sliderReleased.connect(lambda k=key: self.release_pine_target(k))
-            column.addWidget(dial, alignment=Qt.AlignmentFlag.AlignHCenter)
-            if key == "zaber":
                 self.zaber_max_label = QLabel("1500 mm")
                 column.addWidget(self.zaber_max_label, alignment=Qt.AlignmentFlag.AlignHCenter)
+            if key in ("pine1", "pine2"):
+                dial = PineAngleDial()
+                dial.angleSelected.connect(lambda angle, k=key: self.set_pine_angle_target(k, angle))
+                self.pine_angle_dials[key] = dial
+            else:
+                dial = LinearAxis()
+                dial.valueChanged.connect(lambda _, k=key: self.send_jog(k))
+            if key == "zaber":
+                dial.sliderReleased.connect(self.release_zaber_target)
+            column.addWidget(dial, alignment=Qt.AlignmentFlag.AlignHCenter)
+            if key == "zaber":
+                self.zaber_min_label = QLabel("0 mm")
+                column.addWidget(self.zaber_min_label, alignment=Qt.AlignmentFlag.AlignHCenter)
                 self.zaber_target_label = QLabel("TARGET · — mm")
                 column.addWidget(self.zaber_target_label)
             self.dials[key] = dial
@@ -451,7 +501,7 @@ class Window(QMainWindow):
             box.setEnabled(False)
             row.addWidget(box)
         controls_layout.addLayout(row)
-        note = QLabel("PINE · RELATIVE POSITION · VISUAL REF")
+        note = QLabel("PINE A + B · ANGLE WHEELS · ZERO = STARTUP REFERENCE (0 RAD, +X) · SHORTEST ARC")
         note.setWordWrap(True)
         controls_layout.addWidget(note)
         requirements = QGroupBox("Required devices")
@@ -551,11 +601,9 @@ class Window(QMainWindow):
         form.addRow("MANUAL HORIZONTAL STEP (mm)", self.pass_spacing)
         self.dual_view = QCheckBox("Dual view · 2 photos 180° apart with PINE A")
         form.addRow("CAPTURE MODE", self.dual_view)
-        self.start_current = QCheckBox("Start at current Zaber position")
-        self.start_current.setChecked(True)
-        self.fields["start"].setEnabled(False)
-        self.start_current.toggled.connect(lambda value: self.fields["start"].setEnabled(not value))
-        form.addRow(self.start_current)
+        self.recording_reference = QLabel("0 mm = BOTTOM / HOME · 1500 mm = TOP")
+        self.recording_reference.setToolTip("All Zaber positions use the homing point at the bottom as 0 mm.")
+        form.addRow("ZABER REFERENCE", self.recording_reference)
         self.output = QLineEdit("captures/concrete_wall")
         form.addRow("OUTPUT", self.output)
         self.record = QPushButton("Scan")
@@ -873,6 +921,18 @@ class Window(QMainWindow):
             self.pine_target_labels[key].setText(f"TARGET · {target} raw")
             self.bridge.submit("set_pine_target", key, target)
 
+    def set_pine_angle_target(self, key, angle):
+        units = self.pine_units_per_revolution.get(key, 0.)
+        if units <= 0:
+            self.log.appendPlainText(f"Set {key.upper()} raw units per revolution in Settings before using the angle wheel.")
+            self.log.show()
+            return
+        self.pine_target_angles[key] = float(angle) % (2 * math.pi)
+        self.pine_target_active[key] = True
+        self.pine_targets_ui[key] = None
+        self.pine_target_labels[key].setText(f"TARGET · {self.pine_target_angles[key]:.2f} rad")
+        self.bridge.submit("set_pine_angle_target", key, self.pine_target_angles[key], units)
+
     @staticmethod
     def set_button_working(button, working, text):
         button.setProperty("working", working)
@@ -883,6 +943,8 @@ class Window(QMainWindow):
     def run_reference(self, key, return_home, button):
         if button.property("working"):
             return
+        if key in self.pine_target_angles:
+            self.pine_target_angles[key] = None
         if key == "zaber":
             self.zaber_target_active = False
         token = f"{key}_return" if return_home else key
@@ -969,11 +1031,13 @@ class Window(QMainWindow):
             field.setDecimals(1)
             field.setSingleStep(10)
             field.setValue(self.pine_units_per_revolution[key])
-            field.valueChanged.connect(lambda value, k=key: self.pine_units_per_revolution.__setitem__(k, value))
+            field.valueChanged.connect(lambda value, k=key: (
+                self.pine_units_per_revolution.__setitem__(k, value), self.refresh()
+            ))
             self.pine_units_fields[key] = field
             form.addRow(title, field)
         layout.addLayout(form)
-        calibration_note = QLabel("Required for accurate ±45° Loop demo movement. Enter the measured PINE position-count change for one full output-axis revolution.")
+        calibration_note = QLabel("BFM Pan/Tilt default: 204800 raw units per output revolution (1:32, 0.001758°/step). Change only for a different motor or gear ratio.")
         calibration_note.setWordWrap(True)
         layout.addWidget(calibration_note)
         self.device_details = QLabel(self.format_device_details())
@@ -1040,7 +1104,7 @@ class Window(QMainWindow):
             self.manual_pass_completed = 0
             self.update_pass_status()
         config = {key: field.value() for key, field in self.fields.items()}
-        config.update(start_current=self.start_current.isChecked(), output=self.output.text().strip(),
+        config.update(start_current=False, output=self.output.text().strip(),
                       pass_count=self.pass_count.value(),
                       pass_spacing_mm=self.pass_spacing.value(),
                       require_pine=self.require_pine.isChecked() or self.dual_view.isChecked(),
@@ -1072,6 +1136,9 @@ class Window(QMainWindow):
             box.setEnabled(available)
             self.dials[key].setEnabled(available and (key != "zaber" or self.zaber_homed))
             self.speeds[key].setEnabled(available)
+        for key, dial in self.pine_angle_dials.items():
+            dial.setEnabled(key in self.connected and not self.busy and not self.detection_running
+                            )
         for token, button in self.reference_buttons.items():
             key = token.removesuffix("_return")
             button.setEnabled(key in self.connected and not self.busy and not self.detection_running
@@ -1224,6 +1291,7 @@ class Window(QMainWindow):
             travel_mm = max(.1, float(value))
             self.dials["zaber"].set_travel_mm(travel_mm)
             self.zaber_max_label.setText(f"{travel_mm:.1f} mm")
+            self.recording_reference.setText(f"0 mm = BOTTOM / HOME · {travel_mm:.1f} mm = TOP")
             for key in ("start", "end"):
                 field = self.fields[key]
                 field.setRange(0, travel_mm)
@@ -1251,6 +1319,16 @@ class Window(QMainWindow):
                         self.pine_target_labels[key].setText(f"HOLD · {target:.0f} raw")
                     elif not self.pine_target_active[key]:
                         self.pine_target_labels[key].setText("TARGET · — raw")
+                if key in self.pine_angle_dials:
+                    dial = self.pine_angle_dials[key]
+                    units = self.pine_units_per_revolution.get(key, 0.)
+                    target = self.pine_targets_ui.get(key)
+                    if (self.pine_target_active[key] and target is not None
+                            and abs(position - target) <= 2):
+                        self.pine_target_active[key] = False
+                        self.pine_target_angles[key] = None
+                    if units > 0 and not dial.held and not self.pine_target_active[key]:
+                        dial.set_angle((position % units) * 2 * math.pi / units)
             slider = self.dials["zaber"]
             if self.zaber_target_active:
                 self.zaber_target_label.setText(f"HOLD · {slider.value() / 10.:.1f} mm")
@@ -1286,7 +1364,10 @@ class Window(QMainWindow):
             key, target = value["key"], float(value["target"])
             self.pine_targets_ui[key] = target
             self.pine_target_active[key] = True
-            self.pine_target_labels[key].setText(f"HOLD · {target:.0f} raw")
+            if key in self.pine_target_angles and self.pine_target_angles[key] is not None:
+                self.pine_target_labels[key].setText(f"HOLD · {self.pine_target_angles[key]:.2f} rad · {target:.0f} raw")
+            else:
+                self.pine_target_labels[key].setText(f"HOLD · {target:.0f} raw")
         elif kind == "loop_demo":
             self.loop_demo_active = bool(value)
             self.loop_demo_starting = False
@@ -1314,9 +1395,14 @@ class Window(QMainWindow):
                 self.set_button_working(button, False, self.reference_button_text[value])
             key = value.removesuffix("_return")
             if key in self.pine_target_active:
-                self.dials[key].blockSignals(True)
-                self.dials[key].setValue(0)
-                self.dials[key].blockSignals(False)
+                self.pine_target_active[key] = False
+                self.pine_targets_ui[key] = None
+                if key in self.pine_target_labels:
+                    self.pine_target_labels[key].setText("TARGET · — raw")
+                if key in self.pine_angle_dials:
+                    units = self.pine_units_per_revolution.get(key, 0.)
+                    if units > 0:
+                        self.pine_angle_dials[key].set_angle((self.positions[key] % units) * 2 * math.pi / units)
             self.refresh()
 
     def closeEvent(self, event):
@@ -1378,7 +1464,6 @@ def main():
         }
         QPushButton:disabled[working="true"] { color: #ffffff; background: #DB000D; border-color: #a9000a; }
         QToolButton:hover:!disabled, QToolButton:pressed { background: #fff1f2; color: #DB000D; }
-        QDial[jogging="true"] { background: #fff1f2; border: 2px solid #DB000D; border-radius: 72px; }
         QSlider[jogging="true"] { background: #fff1f2; }
         QGroupBox { padding-top: 20px; font-weight: bold; border: 1px solid #e5e5e5; border-radius: 8px; margin-top: 8px; }
         QTabBar::tab { padding: 12px; color: #333333; }

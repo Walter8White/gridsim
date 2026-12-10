@@ -111,11 +111,11 @@ class Station:
         self.emit("status", message)
 
     def zaber_device_to_station_mm(self, position_mm):
-        """Reflect device coordinates because the Zaber is mounted end-for-end."""
-        return self.zaber_device_max_mm - float(position_mm)
+        """Map device coordinates directly from the homing end at limit.min."""
+        return float(position_mm) - self.zaber_device_min_mm
 
     def zaber_station_to_device_mm(self, position_mm):
-        return self.zaber_device_max_mm - float(position_mm)
+        return self.zaber_device_min_mm + float(position_mm)
 
     async def set_camera_setting(self, settings):
         if not self.phone:
@@ -480,6 +480,22 @@ class Station:
         self.pine_targets[key] = target
         self.demands[key] = (0., time.monotonic())
         self.emit("pine_target", {"key": key, "target": target})
+
+    async def set_pine_angle_target(self, key, angle, units_per_revolution):
+        if (key not in self.pine_targets or not math.isfinite(angle)
+                or not math.isfinite(units_per_revolution) or units_per_revolution <= 0):
+            raise ValueError("Invalid PINE angle or revolution calibration")
+        if key not in self.connected or self.scan or self.detecting or self.homing:
+            return
+        current = self.position[key]
+        if not self.demo:
+            motor = self.motor_ports[0 if key == "pine1" else 1]
+            current = await self.pine_command("MGP", motor, position=True)
+            self.position[key] = current
+        target_mod = (angle % (2 * math.pi)) * units_per_revolution / (2 * math.pi)
+        current_mod = current % units_per_revolution
+        delta = (target_mod - current_mod + units_per_revolution / 2) % units_per_revolution - units_per_revolution / 2
+        self.set_pine_target(key, round(current + delta))
 
     def set_zaber_target(self, target):
         if not math.isfinite(target) or not 0 <= target <= self.zaber_travel_mm:

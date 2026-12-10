@@ -208,16 +208,16 @@ from PySide6.QtTest import QTest
 from PySide6.QtCore import Qt, QPoint
 slider = window.dials["zaber"]
 assert slider.orientation() == Qt.Orientation.Vertical
-assert slider.invertedAppearance()
+assert not slider.invertedAppearance()
 assert slider.minimum() == 0 and slider.maximum() == 1500
-QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=QPoint(slider.width() // 2, slider.height() - 12))
+QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=QPoint(slider.width() // 2, 12))
 bridge.submit("jog", "pine1", 0).result(5)
 assert slider.value() == 1500
 assert bridge.station.zaber_target == 1500
 QTest.mouseRelease(slider, Qt.MouseButton.LeftButton)
 bridge.submit("jog", "pine1", 0).result(5)
 assert bridge.station.zaber_target is None
-QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=QPoint(slider.width() // 2, 12))
+QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=QPoint(slider.width() // 2, slider.height() - 12))
 bridge.submit("jog", "pine1", 0).result(5)
 assert slider.value() == 0
 assert bridge.station.zaber_target == 0

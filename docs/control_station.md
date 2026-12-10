@@ -59,8 +59,8 @@ from centre control the signed jogging demand. Release to centre the dial and
 stop requesting motion. Tab changes and application focus loss also release
 all dials. Mouse wheel and keyboard input cannot latch a jog demand.
 
-The Zaber is shown as a vertical linear slider, with **0 mm at the top** and
-the configured travel maximum at the bottom. Hold and drag to update the
+The Zaber is shown as a vertical linear slider, with **0 mm at the bottom**
+(the homing position) and **1500 mm at the top**. Hold and drag to update the
 target; the Zaber's built-in position controller executes absolute moves. The station only sends
 an updated target after it changes by 1 mm, then sends the final target on
 release. Positions within 0.5 mm are accepted, avoiding repeated correction
@@ -69,14 +69,19 @@ that position.
 **STOP ALL / Esc** stops motion and clears the hold. Slider resolution is
 **0.1 mm**. On connection, the station reads the Zaber's configured
 `limit.min` and `limit.max` and sets the slider and scan range to that actual
-travel. The Zaber is mounted end-for-end, so station 0 mm maps to the device's `limit.max`
-and the station's maximum maps to `limit.min`. The Zaber speed starts at
+travel. Station 0 mm maps to the homed device end (`limit.min`) and 1500 mm
+maps to `limit.max`. Manual controls,
+photo recording and capture metadata all use this station coordinate. The Zaber speed starts at
 **10 mm/s**. Each motor has its own
 speed field: **0.001–100 mm/s** for Zaber and **1–100% controller speed** for
 each PINE motor, initially set to 1.
-The PINE circular controls now drag position targets in raw controller units;
-the latest target remains active after release. They send absolute `MPS`
-position commands and let PINE execute each move. This is not a host-side PID:
+The PINE circular controls are full-circle angle wheels. Their **0 rad** mark
+is at the right (+X), aligned with each motor's raw position 0 startup
+reference. Both settings default to 204,800 raw units/revolution for the BFM
+Pan/Tilt axes; change them only for a different motor or gear ratio. On release,
+the station selects the equivalent target that requires the shortest rotation
+and sends an absolute `MPS` position command. The latest target remains active
+after release. This is not a host-side PID:
 the BLE protocol used here exposes position reads and target moves, but no
 verified continuous-velocity or immediate-stop command. A move already accepted
 by PINE may finish after release, disconnect, or **STOP ALL**. Keep hardware
@@ -96,8 +101,10 @@ moves the Zaber between **300 and 900 mm** at **40 mm/s**. PINE motor A moves
 from its start position to +45° while motor B moves to −45°, then they swap
 targets on the next leg. The cycle begins by moving to 300 mm. Configure each
 PINE motor's raw position counts per full output-axis revolution in Settings;
-the demo requires these values to convert degrees safely. The default of 200
-counts/revolution is used only in software demo mode.
+the demo uses the same calibration as the angle wheels. For the BFM Pan/Tilt
+mechanism, the default is 204,800 counts/revolution, based on its 1:32 gearbox
+and published precision of 0.001758° per step. Change this value for a
+different motor or gear ratio.
 
 **STOP ALL** cancels the loop and stops the Zaber. PINE may finish its most
 recent position target because this connection has no verified immediate-stop
@@ -114,8 +121,10 @@ connections, and exit.
 
 ## Photo recording
 
-Set a start position (or select current position), end position, positive
-step, travel speed, settle time, upload timeout and output directory. Defaults
+Set an editable start position, end position, positive step, travel speed,
+settle time, upload timeout and output directory. Start and end use the same
+station coordinates as manual control: **0 mm is the homing position at the
+bottom**, and **1500 mm is the top**. Defaults
 are **40 mm/s**, **0.1 s** settling and a **60 s** photo/upload timeout. Both
 ascending and descending scans are supported. The endpoint is included even
 if the step does not divide the distance. Scans over 1,000 photos are rejected.
